@@ -109,4 +109,25 @@ return [
             removeTree($root);
         }
     },
+    'CLI health and restore-run reject bad arguments without taking a backup' => function (): void {
+        $root = tempDir();
+        try {
+            [$code] = runCliFixture(['--health', '--probe'], $root);
+            assertSameValue(2, $code);
+            [$code, , $err] = runCliFixture(['--config-dir=' . $root, '--restore-run=not-a-run'], $root);
+            assertSameValue(2, $code);
+            assertTrue(str_contains($err, '--restore-run'));
+            [$code] = runCliFixture(['--config-dir=' . $root, '--health', '--only=source01'], $root);
+            assertSameValue(2, $code);
+            file_put_contents($root . '/settings.ini', "slack-url = \"\"\n");
+            file_put_contents($root . '/database.ini', "[primary]\nhost = db.example.test\nusername = backup\npassword = secret\ndatabase[] = app\n");
+            [$code, $out] = runCliFixture(['--config-dir=' . $root, '--health'], $root);
+            assertSameValue(5, $code);
+            assertTrue(str_contains($out, 'no successful backup'));
+            assertTrue(!is_dir($root . '/logs'));
+            assertTrue(!is_dir($root . '/sql_storage'));
+        } finally {
+            removeTree($root);
+        }
+    },
 ];

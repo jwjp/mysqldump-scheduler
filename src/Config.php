@@ -6,6 +6,8 @@ namespace MySQLDumpScheduler;
 
 use InvalidArgumentException;
 
+require_once __DIR__ . '/ArchiveCrypto.php';
+
 final class Config
 {
     private const SETTINGS_KEYS = [
@@ -13,6 +15,7 @@ final class Config
         'localhost-port', 'localhost-username', 'localhost-password', 'restore-databases',
         'retention-days', 'process-timeout', 'slack-url', 'slack-timeout', 'slack-ca-bundle', 'ssl-mode',
         'compress', 'mirror-directory', 'min-free-megabytes', 'log-max-bytes', 'log-keep',
+        'preflight', 'encrypt', 'encrypt-key-file', 'restore-drill', 'health-max-age-hours',
     ];
 
     private const SSL_MODES = ['REQUIRED', 'PREFERRED', 'DISABLED'];
@@ -89,7 +92,7 @@ final class Config
                     $tables = array_values(array_unique($tables));
                 }
 
-                if ($settings['restore-enabled']) {
+                if ($settings['restore-enabled'] || $settings['restore-drill']) {
                     $databaseKey = strtolower($database);
                     if (in_array($databaseKey, self::SYSTEM_DATABASES, true)) {
                         throw new InvalidArgumentException($context . ': restoring a MySQL system database is forbidden.');
@@ -191,15 +194,17 @@ final class Config
     {
         $context = 'settings.ini';
         $restore = self::boolean($input, 'restore-enabled', false, $context);
+        $drill = self::boolean($input, 'restore-drill', false, $context);
+        $restoring = $restore || $drill;
         $host = self::string($input, 'localhost-host', $context, false, '127.0.0.1');
-        if ($restore && !self::isLoopback($host)) {
-            throw new InvalidArgumentException('settings.ini: localhost-host must be localhost, 127.0.0.1, or ::1 when restore is enabled.');
+        if ($restoring && !self::isLoopback($host)) {
+            throw new InvalidArgumentException('settings.ini: localhost-host must be localhost, 127.0.0.1, or ::1 when restore or a scratch drill is enabled.');
         }
         $databases = array_key_exists('restore-databases', $input)
             ? self::indexed($input, 'restore-databases', $context, false, false)
             : [];
-        if ($restore && $databases === []) {
-            throw new InvalidArgumentException('settings.ini: restore-databases must explicitly list every database when restore is enabled.');
+        if ($restoring && $databases === []) {
+            throw new InvalidArgumentException('settings.ini: restore-databases must explicitly list every database when restore or a scratch drill is enabled.');
         }
         $seen = [];
         foreach ($databases as $database) {
@@ -243,6 +248,15 @@ final class Config
         if ($compress && !extension_loaded('zlib')) {
             throw new InvalidArgumentException('settings.ini: compress requires the PHP zlib extension.');
         }
+        $encrypt = self::boolean($input, 'encrypt', false, $context);
+        $key = '';
+        if ($encrypt) {
+            if (!extension_loaded('openssl')) {
+                throw new InvalidArgumentException('settings.ini: encrypt requires the PHP openssl extension.');
+            }
+            $keyPath = self::resolvePath($root, self::string($input, 'encrypt-key-file', $context));
+            $key = ArchiveCrypto::loadKey($keyPath);
+        }
         $mirror = self::string($input, 'mirror-directory', $context, true, '');
         if ($mirror !== '') {
             $mirror = self::mirrorDirectory($root, $mirror);
@@ -254,12 +268,13 @@ final class Config
             'mysql-binary' => self::resolveExecutable($root, $mysql),
             'mysqldump-binary' => self::resolveExecutable($root, $mysqldump),
             'restore-enabled' => $restore,
+            'restore-drill' => $drill,
             'localhost-host' => $host,
             'localhost-port' => self::integer($input, 'localhost-port', 3306, 1, 65535, $context),
-            'localhost-username' => $restore
+            'localhost-username' => $restoring
                 ? self::string($input, 'localhost-username', $context)
                 : self::string($input, 'localhost-username', $context, true, ''),
-            'localhost-password' => $restore
+            'localhost-password' => $restoring
                 ? self::string($input, 'localhost-password', $context, true)
                 : self::string($input, 'localhost-password', $context, true, ''),
             'restore-databases' => array_values($databases),
@@ -270,10 +285,14 @@ final class Config
             'slack-ca-bundle' => $caBundle,
             'ssl-mode' => $sslMode,
             'compress' => $compress,
+            'encrypt' => $encrypt,
+            'encrypt-key' => $key,
+            'preflight' => self::boolean($input, 'preflight', true, $context),
             'mirror-directory' => $mirror,
             'min-free-megabytes' => self::integer($input, 'min-free-megabytes', 0, 0, 100000000, $context),
             'log-max-bytes' => self::integer($input, 'log-max-bytes', 10485760, 256, 1073741824, $context),
             'log-keep' => self::integer($input, 'log-keep', 5, 1, 50, $context),
+            'health-max-age-hours' => self::integer($input, 'health-max-age-hours', 26, 1, 8760, $context),
         ];
     }
 

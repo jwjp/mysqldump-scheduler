@@ -17,22 +17,35 @@ date_default_timezone_set('Asia/Seoul');
 $rootPath = __DIR__;
 $mode = 'run';
 $only = null;
+$restoreRun = null;
 foreach (array_slice($argv, 1) as $argument) {
     if ($argument === '--help' || $argument === '-h') {
-        echo "Usage: php MySQLDump.php [--config-dir=PATH] [--check|--list|--verify|--probe] [--only=SOURCE[/DATABASE]]\n";
-        echo "--check    Validate configuration without connecting or writing backups.\n";
-        echo "--list     Show recorded backup runs. Read-only, and does not take the lock.\n";
-        echo "--verify   Recompute SHA-256 checksums for archived dumps. Read-only.\n";
-        echo "--probe    Connect to each selected server without dumping data.\n";
-        echo "--only     Limit a backup, --check, or --probe to one source or source/database.\n";
+        echo "Usage: php MySQLDump.php [--config-dir=PATH] [--check|--list|--verify|--probe|--health|--drill|--restore-run=RUNID] [--only=SOURCE[/DATABASE]]\n";
+        echo "--check         Validate configuration without connecting or writing backups.\n";
+        echo "--list          Show recorded backup runs. Read-only, and does not take the lock.\n";
+        echo "--verify        Recompute SHA-256 checksums for archived dumps. Read-only.\n";
+        echo "--probe         Connect to each selected server without dumping data.\n";
+        echo "--health        Fail when the newest successful backup is missing or too old.\n";
+        echo "--drill         Restore the newest successful backup into a scratch database, then drop it.\n";
+        echo "--restore-run   Restore one successful archived run onto the loopback allowlist.\n";
+        echo "--only          Limit a backup, --check, --probe, --drill, or --restore-run to one source or source/database.\n";
         exit(0);
     }
-    if (in_array($argument, ['--check', '--list', '--verify', '--probe'], true)) {
+    if (in_array($argument, ['--check', '--list', '--verify', '--probe', '--health', '--drill'], true)) {
         if ($mode !== 'run') {
-            fwrite(STDERR, "Use only one of --check, --list, --verify, or --probe.\n");
+            fwrite(STDERR, "Use only one of --check, --list, --verify, --probe, --health, --drill, or --restore-run.\n");
             exit(2);
         }
         $mode = substr($argument, 2);
+        continue;
+    }
+    if (str_starts_with($argument, '--restore-run=') && strlen($argument) > 14) {
+        if ($mode !== 'run' || $restoreRun !== null) {
+            fwrite(STDERR, "Use only one of --check, --list, --verify, --probe, --health, --drill, or --restore-run.\n");
+            exit(2);
+        }
+        $restoreRun = substr($argument, 14);
+        $mode = 'restore-run';
         continue;
     }
     if (str_starts_with($argument, '--only=') && strlen($argument) > 7) {
@@ -55,8 +68,12 @@ if ($only !== null && !preg_match('/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\/[A-Za-z0
     fwrite(STDERR, "The --only selector must be SOURCE or SOURCE/DATABASE.\n");
     exit(2);
 }
-if ($only !== null && in_array($mode, ['list', 'verify'], true)) {
-    fwrite(STDERR, "--only cannot be combined with --list or --verify.\n");
+if ($mode === 'restore-run' && !preg_match('/^[0-9]{6}-[a-f0-9]{16}$/D', (string) $restoreRun)) {
+    fwrite(STDERR, "The --restore-run value must be a run id (HHMMSS- plus 16 hex characters).\n");
+    exit(2);
+}
+if ($only !== null && in_array($mode, ['list', 'verify', 'health'], true)) {
+    fwrite(STDERR, "--only cannot be combined with --list, --verify, or --health.\n");
     exit(2);
 }
 
@@ -75,14 +92,24 @@ try {
         $config = $config->only($only);
     }
     if ($mode === 'check') {
-        echo sprintf("Configuration OK: %d database(s), restore %s, compression %s, mirror %s.\n", count($config->jobs),
+        echo sprintf("Configuration OK: %d database(s), restore %s, compression %s, mirror %s, encryption %s, preflight %s.\n", count($config->jobs),
             $config->settings['restore-enabled'] ? 'enabled' : 'disabled',
             $config->settings['compress'] ? 'enabled' : 'disabled',
-            $config->settings['mirror-directory'] !== '' ? 'enabled' : 'disabled');
+            $config->settings['mirror-directory'] !== '' ? 'enabled' : 'disabled',
+            $config->settings['encrypt'] ? 'enabled' : 'disabled',
+            $config->settings['preflight'] ? 'enabled' : 'disabled');
         exit(0);
     }
     $scheduler = new MySQLDumpScheduler\Scheduler($config);
-    exit($mode === 'probe' ? $scheduler->probe() : $scheduler->run());
+    if ($mode === 'health') {
+        exit($scheduler->health());
+    }
+    exit(match ($mode) {
+        'probe' => $scheduler->probe(),
+        'drill' => $scheduler->drill(),
+        'restore-run' => $scheduler->restoreRun((string) $restoreRun),
+        default => $scheduler->run(),
+    });
 } catch (InvalidArgumentException $error) {
     fwrite(STDERR, $error->getMessage() . PHP_EOL);
     exit(str_starts_with($error->getMessage(), 'The --only') ? 2 : 1);

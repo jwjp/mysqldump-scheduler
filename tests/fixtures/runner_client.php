@@ -30,6 +30,9 @@ if ($mode === 'inspect') {
 } elseif ($mode === 'failure') {
     fwrite(STDERR, 'simulated client failure');
     exit(23);
+} elseif ($mode === 'stream') {
+    echo "SELECT 1;\n";
+    fwrite(STDERR, 'client diagnostic');
 } elseif ($mode === 'redact') {
     $password = parse_ini_string($options, true, INI_SCANNER_RAW)['client']['password'];
     echo str_repeat('x', 65530) . $password . ' after boundary';

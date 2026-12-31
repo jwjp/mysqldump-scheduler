@@ -151,4 +151,48 @@ return [
             removeTree($mirror);
         }
     },
+    'storage encrypts ciphertext, decrypts it for restore, and can prune it' => function (): void {
+        $root = tempDir();
+        try {
+            $key = random_bytes(32);
+            $storage = new BackupStorage($root);
+            $storage->begin();
+            $filename = 'dump-001-source-app.sql.enc';
+            $sql = "-- fixture\nSELECT 1;\n";
+            file_put_contents($storage->dumpPartial($filename), $sql);
+            $archived = $storage->publish($filename, $key);
+            assertSameValue('MDS1', substr((string) file_get_contents($archived), 0, 4));
+            assertSameValue([], glob($root . '/sql_storage/*/*/*.sql'));
+            $plain = $storage->readableSql($filename, $key);
+            assertSameValue($sql, file_get_contents($plain));
+            $storage->releaseRead($plain);
+            assertTrue(!is_file($plain));
+            $tampered = (string) file_get_contents($archived);
+            $tampered[strlen($tampered) - 1] = $tampered[strlen($tampered) - 1] === 'A' ? 'B' : 'A';
+            file_put_contents($archived, $tampered);
+            assertThrows(fn() => $storage->readableSql($filename, $key), 'authentication');
+        } finally {
+            removeTree($root);
+        }
+    },
+    'retention deletes an expired encrypted run' => function (): void {
+        $root = tempDir();
+        try {
+            $run = $root . '/sql_storage/20000101/010101-000000000000000b';
+            mkdir($run, 0700, true);
+            $body = 'ciphertext';
+            file_put_contents($run . '/dump-001-source-app.sql.enc', $body);
+            file_put_contents($run . '/manifest.json', json_encode([
+                'schema' => 1, 'runId' => '010101-000000000000000b', 'status' => 'success',
+                'completedAt' => '2000-01-01T00:00:00+09:00',
+                'jobs' => [['filename' => 'dump-001-source-app.sql.enc', 'dump' => 'success', 'archive' => 'success', 'restore' => 'disabled']],
+            ], JSON_THROW_ON_ERROR));
+            $storage = new BackupStorage($root);
+            $storage->begin();
+            $storage->prune(30);
+            assertTrue(!is_dir($run));
+        } finally {
+            removeTree($root);
+        }
+    },
 ];

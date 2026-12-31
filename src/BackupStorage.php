@@ -5,12 +5,15 @@ declare(strict_types=1);
 namespace MySQLDumpScheduler;
 
 use DateTimeImmutable;
+use InvalidArgumentException;
 use RuntimeException;
 use Throwable;
 
+require_once __DIR__ . '/ArchiveCrypto.php';
+
 class BackupStorage
 {
-    private const DUMP_NAME = '/^dump-[0-9]+-[A-Za-z0-9_$-]+\.sql(?:\.gz)?$/D';
+    private const DUMP_NAME = '/^dump-[0-9]+-[A-Za-z0-9_$-]+\.sql(?:\.gz)?(?:\.enc)?$/D';
 
     private string $basePath;
     private ?string $runPath = null;
@@ -40,42 +43,132 @@ class BackupStorage
         return $this->runPath . '/' . $filename;
     }
 
-    /** mysqldump always writes plain SQL. Compression happens later, when publishing. */
+    /** Plain SQL partial. Streaming gzip writes compressedPartial() directly and skips this file. */
     public function dumpPartial(string $filename): string
     {
         return $this->path($this->plainName($filename)) . '.partial';
     }
 
-    public function publish(string $filename): string
+    /** Gzip bytes before encryption, named like the stored .sql.gz plus .partial. */
+    public function compressedPartial(string $filename): string
+    {
+        $gzipName = str_ends_with($filename, '.enc') ? substr($filename, 0, -4) : $filename;
+        if (!str_ends_with($gzipName, '.sql.gz')) {
+            throw new RuntimeException('Streaming compression requires a gzip archive name.');
+        }
+        return $this->path($gzipName) . '.partial';
+    }
+
+    public function preflightFile(): string
+    {
+        if ($this->runPath === null) {
+            throw new RuntimeException('Backup storage is not initialized.');
+        }
+        return $this->runPath . '/.preflight-' . bin2hex(random_bytes(8)) . '.sql';
+    }
+
+    public function temporarySql(): string
+    {
+        if ($this->runPath === null) {
+            throw new RuntimeException('Backup storage is not initialized.');
+        }
+        $path = $this->runPath . '/.restore-' . bin2hex(random_bytes(8)) . '.sql';
+        $handle = @fopen($path, 'xb');
+        if ($handle === false) {
+            throw new RuntimeException('Cannot create a temporary SQL file.');
+        }
+        fclose($handle);
+        return $path;
+    }
+
+    /** @return array<string, mixed> */
+    public function openRun(string $runId): array
+    {
+        if (!preg_match('/^[0-9]{6}-[a-f0-9]{16}$/D', $runId)) {
+            throw new InvalidArgumentException('The run id must be HHMMSS plus 16 hex characters.');
+        }
+        $matches = [];
+        foreach ($this->runDirectories() as $run) {
+            if ($run['runId'] === $runId) {
+                $matches[] = $run;
+            }
+        }
+        if (count($matches) !== 1) {
+            throw new RuntimeException(count($matches) === 0 ? 'No backup run matches that id.' : 'More than one backup run matches that id.');
+        }
+        $run = $matches[0];
+        if ($run['manifest'] === null) {
+            throw new RuntimeException($run['error'] ?? 'The backup manifest is unreadable.');
+        }
+        $this->runPath = $run['path'];
+        return $run['manifest'];
+    }
+
+    public function assertNoPartials(): void
+    {
+        if ($this->runPath === null) {
+            throw new RuntimeException('Backup storage is not initialized.');
+        }
+        foreach ($this->entries($this->runPath) as $entry) {
+            if (str_ends_with($entry, '.partial')) {
+                throw new RuntimeException('Refusing to restore a run that still contains a partial file.');
+            }
+        }
+    }
+
+    public function publish(string $filename, ?string $key = null): string
     {
         $destination = $this->path($filename);
-        $plainPartial = $this->dumpPartial($filename);
-        clearstatcache(true, $plainPartial);
-        if (is_link($plainPartial) || !is_file($plainPartial) || filesize($plainPartial) === 0) {
-            throw new RuntimeException('The dump is missing or empty; it was not archived.');
+        $encrypted = str_ends_with($filename, '.enc');
+        $compressed = str_contains($filename, '.sql.gz');
+        if ($encrypted && ($key === null || strlen($key) !== 32)) {
+            throw new RuntimeException('Encryption requires a 32-byte key.');
         }
-        if (!str_ends_with($filename, '.gz')) {
-            $this->moveIntoPlace($plainPartial, $destination);
-            return $destination;
+        $plainPartial = $this->path($this->plainName($filename)) . '.partial';
+        $gzipPartial = $compressed ? $this->compressedPartial($filename) : null;
+        if ($compressed && $gzipPartial !== null && $this->occupiedFile($gzipPartial)) {
+            $this->assertGzipIntact($gzipPartial);
+            $this->discardPlainPartial($plainPartial);
+            $source = $gzipPartial;
+        } elseif ($compressed && $gzipPartial !== null) {
+            if (!$this->occupiedFile($plainPartial)) {
+                throw new RuntimeException('The dump is missing or empty; it was not archived.');
+            }
+            try {
+                $this->writeGzip($plainPartial, $gzipPartial);
+                $this->assertGzipIntact($gzipPartial);
+            } catch (Throwable $error) {
+                $this->discardFile($gzipPartial);
+                throw $error;
+            }
+            if (!unlink($plainPartial)) {
+                $this->discardFile($gzipPartial);
+                throw new RuntimeException('Cannot remove the uncompressed dump after compression.');
+            }
+            $source = $gzipPartial;
+        } else {
+            if (!$this->occupiedFile($plainPartial)) {
+                throw new RuntimeException('The dump is missing or empty; it was not archived.');
+            }
+            $source = $plainPartial;
         }
 
-        $gzipPartial = $destination . '.partial';
+        if (!$encrypted) {
+            $this->moveIntoPlace($source, $destination);
+            return $destination;
+        }
+        $encryptedPartial = $destination . '.partial';
         try {
-            $this->writeGzip($plainPartial, $gzipPartial);
-            $this->assertGzipIntact($gzipPartial);
+            ArchiveCrypto::encryptFile($source, $encryptedPartial, $key);
         } catch (Throwable $error) {
-            if (!is_link($gzipPartial) && is_file($gzipPartial)) {
-                @unlink($gzipPartial);
-            }
+            $this->discardFile($encryptedPartial);
             throw $error;
         }
-        if (!unlink($plainPartial)) {
-            if (!is_link($gzipPartial) && is_file($gzipPartial)) {
-                @unlink($gzipPartial);
-            }
-            throw new RuntimeException('Cannot remove the uncompressed dump after compression.');
+        if (!unlink($source)) {
+            $this->discardFile($encryptedPartial);
+            throw new RuntimeException('Cannot remove the unencrypted dump after encryption.');
         }
-        $this->moveIntoPlace($gzipPartial, $destination);
+        $this->moveIntoPlace($encryptedPartial, $destination);
         return $destination;
     }
 
@@ -83,71 +176,45 @@ class BackupStorage
      * Plain SQL path for mysql to read. Compressed archives are inflated inside the run directory
      * and must be passed to releaseRead afterwards. The archived file itself is never removed here.
      */
-    public function readableSql(string $filename): string
+    public function readableSql(string $filename, ?string $key = null): string
     {
         $archived = $this->path($filename);
         clearstatcache(true, $archived);
         if (is_link($archived) || !is_file($archived) || filesize($archived) === 0) {
             throw new RuntimeException('The archived dump is missing.');
         }
-        if (!str_ends_with($filename, '.gz')) {
-            return $archived;
-        }
-        if (!extension_loaded('zlib')) {
-            throw new RuntimeException('Reading a compressed dump requires the PHP zlib extension.');
-        }
-        $temporary = $this->runPath . '/.restore-' . bin2hex(random_bytes(8)) . '.sql';
-        $input = gzopen($archived, 'rb');
-        $output = @fopen($temporary, 'xb');
-        if ($input === false || $output === false) {
-            if (is_resource($input)) {
-                gzclose($input);
-            }
-            if (is_resource($output)) {
-                fclose($output);
-            }
-            if (is_file($temporary)) {
-                @unlink($temporary);
-            }
-            throw new RuntimeException('Cannot decompress the archived dump.');
-        }
-        $bytes = 0;
+        $work = $archived;
+        $cleanup = [];
         try {
-            while (!gzeof($input)) {
-                $chunk = gzread($input, 1048576);
-                if ($chunk === false) {
-                    throw new RuntimeException('Cannot decompress the archived dump.');
+            if (str_ends_with($filename, '.enc')) {
+                if ($key === null || strlen($key) !== 32) {
+                    throw new RuntimeException('Decryption requires a 32-byte key.');
                 }
-                if ($chunk === '') {
-                    break;
+                $inner = $this->runPath . '/.restore-' . bin2hex(random_bytes(8)) . (str_contains($filename, '.sql.gz.enc') ? '.sql.gz' : '.sql');
+                ArchiveCrypto::decryptFile($work, $inner, $key);
+                if (!str_ends_with($inner, '.gz')) {
+                    return $inner;
                 }
-                if (fwrite($output, $chunk) !== strlen($chunk)) {
-                    throw new RuntimeException('Cannot write the decompressed dump.');
+                $work = $inner;
+                $cleanup[] = $inner;
+            }
+            if (!str_contains($filename, '.sql.gz')) {
+                return $work;
+            }
+            $temporary = $this->inflateGzip($work);
+            foreach ($cleanup as $file) {
+                if (is_file($file) && !is_link($file) && !unlink($file)) {
+                    $this->discardFile($temporary);
+                    throw new RuntimeException('Cannot remove a temporary decrypted dump.');
                 }
-                $bytes += strlen($chunk);
             }
-            if (!gzclose($input)) {
-                $input = null;
-                throw new RuntimeException('The compressed dump failed integrity validation.');
-            }
-            $input = null;
-            if (!fflush($output)) {
-                throw new RuntimeException('Cannot write the decompressed dump.');
-            }
+            return $temporary;
         } catch (Throwable $error) {
-            if (is_resource($input)) {
-                gzclose($input);
+            foreach ($cleanup as $file) {
+                $this->discardFile($file);
             }
-            fclose($output);
-            @unlink($temporary);
             throw $error;
         }
-        fclose($output);
-        if ($bytes === 0) {
-            @unlink($temporary);
-            throw new RuntimeException('The compressed dump is empty.');
-        }
-        return $temporary;
     }
 
     public function releaseRead(string $path): void
@@ -413,13 +480,101 @@ class BackupStorage
 
     private function plainName(string $filename): string
     {
-        if (str_ends_with($filename, '.sql.gz')) {
-            return substr($filename, 0, -3);
+        $name = $filename;
+        if (str_ends_with($name, '.enc')) {
+            $name = substr($name, 0, -4);
         }
-        if (str_ends_with($filename, '.sql')) {
-            return $filename;
+        if (str_ends_with($name, '.gz')) {
+            $name = substr($name, 0, -3);
         }
-        throw new RuntimeException('Invalid backup filename or uninitialized storage.');
+        if (!str_ends_with($name, '.sql')) {
+            throw new RuntimeException('Invalid backup filename or uninitialized storage.');
+        }
+        return $name;
+    }
+
+    private function occupiedFile(string $path): bool
+    {
+        clearstatcache(true, $path);
+        if (is_link($path)) {
+            throw new RuntimeException('Refusing a linked dump file.');
+        }
+        return is_file($path) && filesize($path) > 0;
+    }
+
+    private function discardPlainPartial(string $path): void
+    {
+        clearstatcache(true, $path);
+        if (is_link($path)) {
+            throw new RuntimeException('Refusing a linked dump file.');
+        }
+        if (is_file($path) && !unlink($path)) {
+            throw new RuntimeException('Cannot remove the uncompressed dump after compression.');
+        }
+    }
+
+    private function discardFile(string $path): void
+    {
+        if (!is_link($path) && is_file($path)) {
+            @unlink($path);
+        }
+    }
+
+    private function inflateGzip(string $source): string
+    {
+        if (!extension_loaded('zlib')) {
+            throw new RuntimeException('Reading a compressed dump requires the PHP zlib extension.');
+        }
+        $temporary = $this->runPath . '/.restore-' . bin2hex(random_bytes(8)) . '.sql';
+        $input = gzopen($source, 'rb');
+        $output = @fopen($temporary, 'xb');
+        if ($input === false || $output === false) {
+            if (is_resource($input)) {
+                gzclose($input);
+            }
+            if (is_resource($output)) {
+                fclose($output);
+            }
+            $this->discardFile($temporary);
+            throw new RuntimeException('Cannot decompress the archived dump.');
+        }
+        $bytes = 0;
+        try {
+            while (!gzeof($input)) {
+                $chunk = gzread($input, 1048576);
+                if ($chunk === false) {
+                    throw new RuntimeException('Cannot decompress the archived dump.');
+                }
+                if ($chunk === '') {
+                    break;
+                }
+                if (fwrite($output, $chunk) !== strlen($chunk)) {
+                    throw new RuntimeException('Cannot write the decompressed dump.');
+                }
+                $bytes += strlen($chunk);
+            }
+            if (!gzclose($input)) {
+                $input = null;
+                throw new RuntimeException('The compressed dump failed integrity validation.');
+            }
+            $input = null;
+            if (!fflush($output)) {
+                throw new RuntimeException('Cannot write the decompressed dump.');
+            }
+        } catch (Throwable $error) {
+            if (is_resource($input)) {
+                gzclose($input);
+            }
+            fclose($output);
+            $this->discardFile($temporary);
+            throw $error;
+        }
+        fclose($output);
+        if ($bytes === 0) {
+            $this->discardFile($temporary);
+            throw new RuntimeException('The compressed dump is empty.');
+        }
+        return $temporary;
     }
 
     private function moveIntoPlace(string $partial, string $destination): void

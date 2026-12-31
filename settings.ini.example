@@ -23,8 +23,25 @@ localhost-port = 3306
 retention-days = 30
 process-timeout = 3600
 
-; Gzip each archived dump. Restore inflates it automatically. Plain .sql files stay valid.
+; Gzip each archived dump while mysqldump is running. Restore inflates it automatically.
 ; compress = true
+
+; Before the full dump, run the same mysqldump options with --no-data.
+; An empty or failed preflight skips that database. Set false only to keep the old behavior.
+; preflight = true
+
+; Encrypt the stored dump with AES-256-GCM. The key file is 32 raw bytes or 64 hex characters.
+; It must not be committed. The manifest stores a checksum of the ciphertext, never the key.
+; php -r "file_put_contents('archive.key', random_bytes(32));"
+; encrypt = true
+; encrypt-key-file = "D:\MySQL Backup Keys\archive.key"
+
+; After a successful archive, import into {database}__drill on the loopback server, compare
+; base-table counts, then drop only that scratch database. This does not replace restore-enabled.
+; restore-drill = false
+
+; --health exits 5 when the newest successful backup is older than this many hours, or missing.
+; health-max-age-hours = 26
 
 ; Refuse to start when the configuration directory's volume has less free space than this.
 ; 0 disables the check. It does not predict how large the next dump will be.

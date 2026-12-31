@@ -11,37 +11,95 @@ class BackupFixtureRunner extends ProcessRunner
 {
     public int $dumpExit = 0;
     public int $restoreExit = 0;
+    public int $preflightExit = 0;
+    public int $sourceCount = 2;
+    public ?int $drillCount = null;
     public bool $sameServer = false;
     public bool $emptyDump = false;
     public bool $failVersion = false;
+    public bool $failSource = false;
+    public bool $failSourceCount = false;
     public string $diagnostic = '';
     public string $restoredSql = '';
+    public array $restored = [];
     public array $calls = [];
 
-    public function run(array $arguments, array $connection, ?string $inputFile = null, int $timeoutSeconds = 3600): array
+    public function run(array $arguments, array $connection, ?string $inputFile = null, int $timeoutSeconds = 3600, ?string $stdoutFile = null): array
     {
-        $this->calls[] = ['arguments' => $arguments, 'inputFile' => $inputFile];
-        if (in_array('--execute=SELECT @@server_uuid', $arguments, true)) {
-            $uuid = ($this->sameServer || $connection['host'] === '127.0.0.1')
-                ? '11111111-1111-1111-1111-111111111111' : '22222222-2222-2222-2222-222222222222';
-            return ['exitCode' => 0, 'stdout' => $uuid . "\n", 'stderr' => ''];
-        }
-        if (in_array('--execute=SELECT @@version', $arguments, true)) {
-            if ($this->failVersion) {
-                return ['exitCode' => 1, 'stdout' => '', 'stderr' => 'cannot connect with backup-secret'];
+        $this->calls[] = ['arguments' => $arguments, 'inputFile' => $inputFile, 'stdoutFile' => $stdoutFile];
+        foreach ($arguments as $argument) {
+            if (str_starts_with($argument, '--execute=')) {
+                return $this->executeQuery(substr($argument, 10), $connection);
             }
-            return ['exitCode' => 0, 'stdout' => "8.0.36-fixture\n", 'stderr' => ''];
+        }
+        if ($stdoutFile !== null) {
+            $sql = $this->emptyDump ? '' : $this->fixtureSql();
+            file_put_contents($stdoutFile, $sql === '' ? '' : gzencode($sql, 6));
+            return ['exitCode' => $this->dumpExit, 'stdout' => '', 'stderr' => $this->diagnostic];
         }
         foreach ($arguments as $argument) {
             if (str_starts_with($argument, '--result-file=')) {
-                file_put_contents(substr($argument, strlen('--result-file=')), $this->emptyDump ? '' : "-- fixture SQL; no real database is contacted\nSELECT 1;\n");
-                return ['exitCode' => $this->dumpExit, 'stdout' => '', 'stderr' => $this->diagnostic];
+                $preflight = in_array('--no-data', $arguments, true);
+                $payload = $preflight
+                    ? ($this->preflightExit === 0 ? "-- preflight\n" : '')
+                    : ($this->emptyDump ? '' : $this->fixtureSql());
+                file_put_contents(substr($argument, strlen('--result-file=')), $payload);
+                return ['exitCode' => $preflight ? $this->preflightExit : $this->dumpExit, 'stdout' => '', 'stderr' => $this->diagnostic];
             }
         }
         assertTrue($inputFile !== null && str_ends_with($inputFile, '.sql'), 'Only published SQL may be restored.');
         assertTrue(is_file($inputFile) && filesize($inputFile) > 0, 'Restore must read the archived file.');
         $this->restoredSql = (string) file_get_contents($inputFile);
+        $this->restored[] = $this->restoredSql;
         return ['exitCode' => $this->restoreExit, 'stdout' => '', 'stderr' => $this->diagnostic];
+    }
+
+    private function executeQuery(string $sql, array $connection): array
+    {
+        if ($sql === 'SELECT @@server_uuid') {
+            if ($this->failSource && ($connection['host'] ?? '') !== '127.0.0.1') {
+                return ['exitCode' => 1, 'stdout' => '', 'stderr' => 'source down'];
+            }
+            $uuid = ($this->sameServer || $connection['host'] === '127.0.0.1')
+                ? '11111111-1111-1111-1111-111111111111' : '22222222-2222-2222-2222-222222222222';
+            return ['exitCode' => 0, 'stdout' => $uuid . "\n", 'stderr' => ''];
+        }
+        if ($sql === 'SELECT @@version') {
+            if ($this->failVersion) {
+                return ['exitCode' => 1, 'stdout' => '', 'stderr' => 'cannot connect with backup-secret'];
+            }
+            return ['exitCode' => 0, 'stdout' => "8.0.36-fixture\n", 'stderr' => ''];
+        }
+        if (str_starts_with($sql, 'SELECT CONCAT_WS(CHAR(31)')) {
+            $uuid = ($this->sameServer || $connection['host'] === '127.0.0.1')
+                ? '11111111-1111-1111-1111-111111111111' : '22222222-2222-2222-2222-222222222222';
+            return ['exitCode' => 0, 'stdout' => "8.0.36-fixture\x1f{$uuid}\x1f1\x1f\n", 'stderr' => ''];
+        }
+        if ($sql === 'SHOW BINARY LOG STATUS' || $sql === 'SHOW MASTER STATUS') {
+            return ['exitCode' => 0, 'stdout' => "binlog.000001\t154\n", 'stderr' => ''];
+        }
+        if (str_contains($sql, 'information_schema.tables')) {
+            if ($this->failSourceCount && !str_contains($sql, '__drill')) {
+                return ['exitCode' => 1, 'stdout' => '', 'stderr' => 'count denied'];
+            }
+            $count = str_contains($sql, '__drill') ? ($this->drillCount ?? $this->sourceCount) : $this->sourceCount;
+            return ['exitCode' => 0, 'stdout' => $count . "\n", 'stderr' => ''];
+        }
+        if (str_starts_with($sql, 'DROP DATABASE IF EXISTS ')) {
+            return ['exitCode' => 0, 'stdout' => '', 'stderr' => ''];
+        }
+        return ['exitCode' => 1, 'stdout' => '', 'stderr' => 'unexpected sql'];
+    }
+
+    private function fixtureSql(): string
+    {
+        return "-- fixture SQL; no real database is contacted\n"
+            . "-- Current Database: `app`\n"
+            . "/*!40000 DROP DATABASE IF EXISTS `app`*/;\n"
+            . "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `app`;\n"
+            . "USE `app`;\n"
+            . "INSERT INTO t VALUES ('app');\n"
+            . "SELECT 1;\n";
     }
 }
 
@@ -65,7 +123,14 @@ function onlyManifest(string $root): array
 
 function backupCalls(BackupFixtureRunner $runner): array
 {
-    return array_values(array_filter($runner->calls, static fn(array $call): bool => !in_array('--execute=SELECT @@server_uuid', $call['arguments'], true)));
+    return array_values(array_filter($runner->calls, static function (array $call): bool {
+        foreach ($call['arguments'] as $argument) {
+            if (str_starts_with($argument, '--execute=') || $argument === '--no-data') {
+                return false;
+            }
+        }
+        return true;
+    }));
 }
 
 return [
@@ -85,7 +150,7 @@ return [
                 assertSameValue('success', $manifest['status']);
                 assertSameValue('disabled', $manifest['jobs'][0]['restore']);
             }
-            $argv = $runner->calls[0]['arguments'];
+            $argv = backupCalls($runner)[0]['arguments'];
             foreach (['--routines', '--events', '--triggers', '--single-transaction', '--ignore-table=app.cache', '--ignore-table=app.queue'] as $flag) {
                 assertTrue(in_array($flag, $argv, true), 'Missing backup scope: ' . $flag);
             }
@@ -137,7 +202,7 @@ return [
         $root = tempDir();
         try {
             $storage = new class($root) extends BackupStorage {
-                public function publish(string $filename): string { throw new RuntimeException('simulated archive failure'); }
+                public function publish(string $filename, ?string $key = null): string { throw new RuntimeException('simulated archive failure'); }
             };
             $runner = new BackupFixtureRunner();
             assertSameValue(1, (new Scheduler(schedulerConfig($root, true), $runner, $storage))->run());
@@ -183,10 +248,12 @@ return [
         try {
             $notifications = 0;
             $notifier = static function () use (&$notifications): bool { $notifications++; return false; };
-            assertSameValue(1, (new Scheduler(schedulerConfig($root), new BackupFixtureRunner(), null, $notifier))->run());
+            assertSameValue(4, (new Scheduler(schedulerConfig($root), new BackupFixtureRunner(), null, $notifier))->run());
             assertSameValue(2, $notifications);
-            assertSameValue('failed', onlyManifest($root)['notifications']);
-            assertSameValue('success', onlyManifest($root)['jobs'][0]['archive']);
+            $manifest = onlyManifest($root);
+            assertSameValue('failed', $manifest['notifications']);
+            assertSameValue('success', $manifest['status']);
+            assertSameValue('success', $manifest['jobs'][0]['archive']);
         } finally {
             removeTree($root);
         }
@@ -251,6 +318,11 @@ return [
             assertSameValue(1, count($archives));
             assertSameValue("\x1f\x8b", substr((string) file_get_contents($archives[0]), 0, 2));
             assertSameValue([], glob($root . '/sql_storage/*/*/*.sql'));
+            $dump = backupCalls($runner)[0];
+            assertTrue(is_string($dump['stdoutFile']) && str_ends_with($dump['stdoutFile'], '.sql.gz.partial'));
+            foreach ($dump['arguments'] as $argument) {
+                assertTrue(!str_starts_with($argument, '--result-file='), 'Compressed dumps stream instead of using a plain result file.');
+            }
             assertTrue(str_contains($runner->restoredSql, 'SELECT 1'));
             $manifest = onlyManifest($root);
             assertSameValue(hash_file('sha256', $archives[0]), $manifest['jobs'][0]['sha256']);
@@ -356,6 +428,181 @@ return [
             $runner->sameServer = true;
             assertSameValue(1, (new Scheduler(schedulerConfig($root, true), $runner))->probe());
             assertTrue(str_contains((string) file_get_contents($root . '/logs/scheduler.log'), 'same MySQL server'));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'scheduler records a recovery point without failing when binlog details exist' => function (): void {
+        $root = tempDir();
+        try {
+            assertSameValue(0, (new Scheduler(schedulerConfig($root), new BackupFixtureRunner()))->run());
+            $source = onlyManifest($root)['sources']['primary'];
+            assertSameValue('8.0.36-fixture', $source['version']);
+            assertSameValue('22222222-2222-2222-2222-222222222222', $source['serverUuid']);
+            assertSameValue(true, $source['logBin']);
+            assertSameValue(null, $source['gtidExecuted']);
+            assertSameValue('binlog.000001', $source['binlogFile']);
+            assertSameValue(154, $source['binlogPosition']);
+            assertSameValue(2, onlyManifest($root)['jobs'][0]['tableCount']);
+        } finally {
+            removeTree($root);
+        }
+    },
+    'scheduler skips the full dump when privilege preflight fails' => function (): void {
+        $root = tempDir();
+        try {
+            $runner = new BackupFixtureRunner();
+            $runner->preflightExit = 9;
+            assertSameValue(1, (new Scheduler(schedulerConfig($root), $runner))->run());
+            $job = onlyManifest($root)['jobs'][0];
+            assertSameValue('failed', $job['dump']);
+            assertSameValue('skipped', $job['archive']);
+            assertSameValue([], backupCalls($runner));
+            assertSameValue([], glob($root . '/sql_storage/*/*/*.sql*'));
+            assertSameValue([], glob($root . '/sql_storage/*/*/.preflight-*'));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'scheduler streams gzip and encrypts the compressed bytes' => function (): void {
+        $root = tempDir();
+        try {
+            file_put_contents($root . '/backup.key', random_bytes(32));
+            $runner = new BackupFixtureRunner();
+            $extra = "compress = true\nencrypt = true\nencrypt-key-file = backup.key\n";
+            assertSameValue(0, (new Scheduler(schedulerConfig($root, true, $extra), $runner))->run());
+            assertSameValue(1, count(glob($root . '/sql_storage/*/*/*.sql.gz.enc')));
+            assertSameValue([], glob($root . '/sql_storage/*/*/*.sql'));
+            assertSameValue([], glob($root . '/sql_storage/*/*/*.gz'));
+            assertTrue(str_contains($runner->restoredSql, 'SELECT 1'));
+            assertTrue(str_contains($runner->restoredSql, 'USE `app`'));
+            $dump = backupCalls($runner)[0];
+            assertTrue(is_string($dump['stdoutFile']) && str_ends_with($dump['stdoutFile'], '.sql.gz.partial'));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'scheduler encrypts the archived bytes and restores plaintext' => function (): void {
+        $root = tempDir();
+        try {
+            $key = random_bytes(32);
+            file_put_contents($root . '/backup.key', bin2hex($key));
+            $runner = new BackupFixtureRunner();
+            $extra = "encrypt = true\nencrypt-key-file = backup.key\n";
+            assertSameValue(0, (new Scheduler(schedulerConfig($root, true, $extra), $runner))->run());
+            $archives = glob($root . '/sql_storage/*/*/*.sql.enc');
+            assertSameValue(1, count($archives));
+            assertSameValue('MDS1', substr((string) file_get_contents($archives[0]), 0, 4));
+            assertTrue(str_contains($runner->restoredSql, 'SELECT 1'));
+            assertTrue(str_contains($runner->restoredSql, 'USE `app`'));
+            $manifest = onlyManifest($root);
+            assertSameValue(hash_file('sha256', $archives[0]), $manifest['jobs'][0]['sha256']);
+            $stored = (string) file_get_contents($archives[0]);
+            $manifestText = (string) file_get_contents(dirname($archives[0]) . '/manifest.json');
+            assertTrue(!str_contains($manifestText, bin2hex($key)));
+            assertTrue(!str_contains($manifestText, $key));
+            assertTrue(!str_contains((string) file_get_contents($root . '/logs/scheduler.log'), bin2hex($key)));
+            $stored[strlen($stored) - 1] = $stored[strlen($stored) - 1] === 'A' ? 'B' : 'A';
+            file_put_contents($archives[0], $stored);
+            $runner->failSource = false;
+            assertSameValue(1, (new Scheduler(schedulerConfig($root, true, $extra), $runner))->restoreRun($manifest['runId']));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'scheduler drills a scratch database and drops only that name' => function (): void {
+        $root = tempDir();
+        try {
+            $runner = new BackupFixtureRunner();
+            $extra = "restore-drill = true\nlocalhost-host = 127.0.0.1\nlocalhost-username = restore_user\nlocalhost-password = restore-secret\nrestore-databases[] = app\n";
+            assertSameValue(0, (new Scheduler(schedulerConfig($root, false, $extra), $runner))->run());
+            $job = onlyManifest($root)['jobs'][0];
+            assertSameValue('disabled', $job['restore']);
+            assertSameValue('success', $job['drill']);
+            assertTrue(str_contains($runner->restoredSql, 'USE `app__drill`'));
+            assertTrue(str_contains($runner->restoredSql, "VALUES ('app')"));
+            assertTrue(!str_contains($runner->restoredSql, 'USE `app`'));
+            $archive = (string) file_get_contents(glob($root . '/sql_storage/*/*/*.sql')[0]);
+            assertTrue(str_contains($archive, 'USE `app`'));
+            $drops = [];
+            foreach ($runner->calls as $call) {
+                foreach ($call['arguments'] as $argument) {
+                    if (str_starts_with($argument, '--execute=DROP DATABASE')) {
+                        $drops[] = $argument;
+                    }
+                }
+            }
+            assertSameValue(['--execute=DROP DATABASE IF EXISTS `app__drill`'], $drops);
+        } finally {
+            removeTree($root);
+        }
+    },
+    'scheduler fails a drill whose scratch table count does not match' => function (): void {
+        $root = tempDir();
+        try {
+            $runner = new BackupFixtureRunner();
+            $runner->drillCount = 9;
+            $extra = "restore-drill = true\nlocalhost-host = 127.0.0.1\nlocalhost-username = restore_user\nlocalhost-password = restore-secret\nrestore-databases[] = app\n";
+            assertSameValue(1, (new Scheduler(schedulerConfig($root, false, $extra), $runner))->run());
+            $job = onlyManifest($root)['jobs'][0];
+            assertSameValue('failed', $job['drill']);
+            assertTrue(str_contains($job['error'], 'base tables'));
+            $drops = 0;
+            foreach ($runner->calls as $call) {
+                foreach ($call['arguments'] as $argument) {
+                    if ($argument === '--execute=DROP DATABASE IF EXISTS `app__drill`') {
+                        $drops++;
+                    }
+                }
+            }
+            assertSameValue(1, $drops);
+        } finally {
+            removeTree($root);
+        }
+    },
+    'scheduler restores an archived run from the manifest uuid when the source is down' => function (): void {
+        $root = tempDir();
+        try {
+            $runner = new BackupFixtureRunner();
+            $config = schedulerConfig($root, true);
+            assertSameValue(0, (new Scheduler($config, $runner))->run());
+            $manifest = onlyManifest($root);
+            $runner->failSource = true;
+            $runner->restoredSql = '';
+            assertSameValue(0, (new Scheduler($config, $runner))->restoreRun($manifest['runId']));
+            assertTrue(str_contains($runner->restoredSql, 'SELECT 1'));
+            assertTrue(str_contains((string) file_get_contents($root . '/logs/scheduler.log'), 'trusted manifest server_uuid'));
+            $path = glob($root . '/sql_storage/*/*/manifest.json')[0];
+            $manifest['sources']['primary']['serverUuid'] = '11111111-1111-1111-1111-111111111111';
+            file_put_contents($path, json_encode($manifest, JSON_THROW_ON_ERROR));
+            $runner->restored = [];
+            assertSameValue(1, (new Scheduler($config, $runner))->restoreRun($manifest['runId']));
+            assertSameValue([], $runner->restored);
+        } finally {
+            removeTree($root);
+        }
+    },
+    'scheduler health reports a fresh backup and a stale one' => function (): void {
+        $root = tempDir();
+        try {
+            $config = schedulerConfig($root);
+            assertSameValue(5, (new Scheduler($config))->health());
+            assertTrue(!is_dir($root . '/logs'));
+            $stale = $root . '/sql_storage/20000101/010101-0000000000000001';
+            mkdir($stale, 0700, true);
+            file_put_contents($stale . '/manifest.json', json_encode([
+                'schema' => 1, 'status' => 'success', 'runId' => '010101-0000000000000001',
+                'completedAt' => '2000-01-01T00:00:00+09:00', 'jobs' => [],
+            ], JSON_THROW_ON_ERROR));
+            assertSameValue(5, (new Scheduler($config))->health());
+            $fresh = $root . '/sql_storage/' . date('Ymd') . '/120000-0000000000000002';
+            mkdir($fresh, 0700, true);
+            file_put_contents($fresh . '/manifest.json', json_encode([
+                'schema' => 1, 'status' => 'success', 'runId' => '120000-0000000000000002',
+                'completedAt' => date(DATE_ATOM), 'jobs' => [],
+            ], JSON_THROW_ON_ERROR));
+            assertSameValue(0, (new Scheduler($config))->health());
+            assertTrue(!is_file($root . '/logs/scheduler.log'));
         } finally {
             removeTree($root);
         }

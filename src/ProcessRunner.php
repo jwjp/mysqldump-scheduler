@@ -13,11 +13,26 @@ class ProcessRunner
     private const OUTPUT_LIMIT = 65536;
 
     /** @return array{exitCode: int, stdout: string, stderr: string} */
-    public function run(array $arguments, array $connection, ?string $inputFile = null, int $timeoutSeconds = 3600): array
+    public function run(array $arguments, array $connection, ?string $inputFile = null, int $timeoutSeconds = 3600, ?string $stdoutFile = null): array
     {
         $this->validate($arguments, $connection, $timeoutSeconds);
         if ($inputFile !== null && (!is_file($inputFile) || !is_readable($inputFile))) {
             throw new RuntimeException('The process input file is not readable.');
+        }
+        if ($stdoutFile !== null) {
+            if (!str_ends_with($stdoutFile, '.gz') || str_contains($stdoutFile, "\0")) {
+                throw new RuntimeException('Streaming output must use a .gz name.');
+            }
+            if (is_link($stdoutFile) || file_exists($stdoutFile)) {
+                throw new RuntimeException('Refusing to overwrite streaming output.');
+            }
+            $parent = dirname($stdoutFile);
+            if (is_link($parent) || !is_dir($parent)) {
+                throw new RuntimeException('The streaming output directory is not available.');
+            }
+            if (!extension_loaded('zlib')) {
+                throw new RuntimeException('Compression requires the PHP zlib extension.');
+            }
         }
 
         $directory = $this->privateDirectory();
@@ -55,7 +70,7 @@ class ProcessRunner
 
             $command = [$arguments[0], '--defaults-file=' . $credentials, '--protocol=TCP'];
             array_push($command, ...array_slice($arguments, 1));
-            return $this->execute($command, $inputFile, $timeoutSeconds, $environment, $directory, $connection['password']);
+            return $this->execute($command, $inputFile, $timeoutSeconds, $environment, $directory, $connection['password'], $stdoutFile);
         } finally {
             $removed = !file_exists($credentials) || @unlink($credentials);
             if (!@rmdir($directory) || !$removed) {
@@ -138,7 +153,7 @@ class ProcessRunner
     }
 
     /** A narrow launch seam allows tests to substitute a local PHP client fixture. */
-    protected function startProcess(array $arguments, array $descriptors, ?array $environment)
+    protected function startProcess(array $arguments, array $descriptors, ?array $environment, array &$pipes = [])
     {
         return @proc_open($arguments, $descriptors, $pipes, null, $environment, [
             'bypass_shell' => true,
@@ -147,13 +162,16 @@ class ProcessRunner
     }
 
     /** @return array{exitCode: int, stdout: string, stderr: string} */
-    private function execute(array $arguments, ?string $inputFile, int $timeoutSeconds, ?array $environment = null, ?string $directory = null, string $password = ''): array
+    private function execute(array $arguments, ?string $inputFile, int $timeoutSeconds, ?array $environment = null, ?string $directory = null, string $password = '', ?string $stdoutFile = null): array
     {
         $streams = [];
         $paths = [];
         $process = null;
+        $pipe = null;
+        $gzip = null;
         try {
-            foreach ([1, 2] as $descriptor) {
+            $captured = $stdoutFile === null ? [1, 2] : [2];
+            foreach ($captured as $descriptor) {
                 if ($directory === null) {
                     $streams[$descriptor] = @tmpfile();
                 } else {
@@ -166,18 +184,39 @@ class ProcessRunner
             }
             $descriptors = [
                 0 => ['file', $inputFile ?? (PHP_OS_FAMILY === 'Windows' ? 'NUL' : '/dev/null'), 'rb'],
-                1 => $streams[1],
+                1 => $stdoutFile === null ? $streams[1] : ['pipe', 'w'],
                 2 => $streams[2],
             ];
-            $process = $this->startProcess($arguments, $descriptors, $environment);
+            $pipes = [];
+            $process = $this->startProcess($arguments, $descriptors, $environment, $pipes);
             if (!is_resource($process)) {
                 throw new RuntimeException('Unable to start the client process. Check its executable and permissions.');
             }
+            if ($stdoutFile !== null) {
+                $pipe = $pipes[1] ?? null;
+                if (!is_resource($pipe)) {
+                    throw new RuntimeException('Unable to read the client output stream.');
+                }
+                $gzip = gzopen($stdoutFile, 'wb6');
+                if ($gzip === false) {
+                    throw new RuntimeException('Cannot open the compressed dump.');
+                }
+            }
             $deadline = hrtime(true) + $timeoutSeconds * 1_000_000_000;
             $timedOut = false;
+            $status = ['running' => true, 'exitcode' => -1];
+            if (is_resource($pipe)) {
+                stream_set_blocking($pipe, false);
+                stream_set_timeout($pipe, 0, 200000);
+            }
             do {
                 $status = proc_get_status($process);
+                $read = is_resource($pipe) && $this->drainGzip($pipe, $gzip);
                 if (!$status['running']) {
+                    if (is_resource($pipe)) {
+                        stream_set_blocking($pipe, true);
+                        $this->drainGzip($pipe, $gzip);
+                    }
                     break;
                 }
                 if (hrtime(true) >= $deadline) {
@@ -185,18 +224,35 @@ class ProcessRunner
                     $this->terminate($process);
                     break;
                 }
-                usleep(20000);
+                if (!$read) {
+                    usleep(20000);
+                }
             } while (true);
+            if (is_resource($gzip) && !gzclose($gzip)) {
+                $gzip = null;
+                throw new RuntimeException('Cannot finish the compressed dump.');
+            }
+            $gzip = null;
+            if (is_resource($pipe)) {
+                fclose($pipe);
+                $pipe = null;
+            }
             $closedCode = proc_close($process);
             $process = null;
             $exitCode = $timedOut ? 124 : ($status['exitcode'] >= 0 ? $status['exitcode'] : $closedCode);
-            $stdout = $this->capture($streams[1], $password);
+            $stdout = $stdoutFile === null ? $this->capture($streams[1], $password) : '';
             $stderr = $this->capture($streams[2], $password);
             if ($timedOut) {
                 $stderr .= "\nClient process exceeded its timeout of {$timeoutSeconds} seconds.";
             }
             return ['exitCode' => $exitCode, 'stdout' => $stdout, 'stderr' => $stderr];
         } finally {
+            if (is_resource($gzip)) {
+                gzclose($gzip);
+            }
+            if (is_resource($pipe)) {
+                fclose($pipe);
+            }
             if (is_resource($process)) {
                 $this->terminate($process);
                 proc_close($process);
@@ -211,6 +267,22 @@ class ProcessRunner
                     throw new RuntimeException('Unable to remove a private process output file.');
                 }
             }
+        }
+    }
+
+    /** @param resource $pipe @param resource $gzip */
+    private function drainGzip($pipe, $gzip): bool
+    {
+        $read = false;
+        while (true) {
+            $chunk = fread($pipe, 65536);
+            if (!is_string($chunk) || $chunk === '') {
+                return $read;
+            }
+            if (gzwrite($gzip, $chunk) !== strlen($chunk)) {
+                throw new RuntimeException('Cannot write the compressed dump.');
+            }
+            $read = true;
         }
     }
 

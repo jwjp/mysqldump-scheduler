@@ -14,7 +14,7 @@ class FixtureProcessRunner extends ProcessRunner
     public ?int $credentialMode = null;
     public ?int $directoryMode = null;
 
-    protected function startProcess(array $arguments, array $descriptors, ?array $environment)
+    protected function startProcess(array $arguments, array $descriptors, ?array $environment, array &$pipes = [])
     {
         if ($arguments[0] === 'runner-fixture') {
             $this->clientArguments = $arguments;
@@ -26,7 +26,7 @@ class FixtureProcessRunner extends ProcessRunner
             }
             $arguments = [PHP_BINARY, __DIR__ . '/fixtures/runner_client.php', ...array_slice($arguments, 1)];
         }
-        return parent::startProcess($arguments, $descriptors, $environment);
+        return parent::startProcess($arguments, $descriptors, $environment, $pipes);
     }
 }
 
@@ -148,5 +148,20 @@ ssl-mode=REQUIRED
         assertThrows(fn() => $runner->run(['runner-fixture'], runnerConnection(), null, 0), 'positive');
         assertThrows(fn() => $runner->run(['runner-fixture'], runnerConnection(), __DIR__ . '/missing-runner-input.sql'), 'not readable');
         assertSameValue([], $runner->clientArguments);
+    },
+    'runner streams stdout into gzip and leaves stderr captured' => function (): void {
+        $directory = tempDir();
+        try {
+            $runner = new FixtureProcessRunner();
+            $output = $directory . '/dump.sql.gz';
+            $result = $runner->run(['runner-fixture', 'stream'], runnerConnection(), null, 10, $output);
+            assertSameValue(0, $result['exitCode']);
+            assertSameValue('', $result['stdout']);
+            assertSameValue('client diagnostic', $result['stderr']);
+            assertSameValue("SELECT 1;\n", gzdecode((string) file_get_contents($output)));
+            assertTrue(!is_dir(dirname($runner->credentialsPath)));
+        } finally {
+            removeTree($directory);
+        }
     },
 ];

@@ -84,6 +84,11 @@ INI;
             assertSameValue(0, $config->settings['min-free-megabytes']);
             assertSameValue(10485760, $config->settings['log-max-bytes']);
             assertSameValue(5, $config->settings['log-keep']);
+            assertSameValue(true, $config->settings['preflight']);
+            assertSameValue(false, $config->settings['encrypt']);
+            assertSameValue('', $config->settings['encrypt-key']);
+            assertSameValue(false, $config->settings['restore-drill']);
+            assertSameValue(26, $config->settings['health-max-age-hours']);
             assertSameValue('primary', $config->jobs[0]['source']);
             assertSameValue(3306, $config->jobs[0]['connection']['port']);
             assertSameValue([], $config->jobs[0]['ignoreTables']);
@@ -159,6 +164,8 @@ INI;
             'localhost-port = 65536', 'localhost-port = nope', 'restore-enabled = perhaps',
             'restore-enabled[] = false', 'compress = perhaps', 'min-free-megabytes = 100000001',
             'log-keep = 0', 'log-keep = 51', 'log-max-bytes = 255',
+            'health-max-age-hours = 0', 'health-max-age-hours = 8761', 'preflight = perhaps',
+            'encrypt = perhaps', 'restore-drill = perhaps',
         ] as $settings) {
             $withConfig($settings, $database, static function ($root): void {
                 assertThrows(static fn () => Config::load($root), 'settings.ini');
@@ -205,6 +212,7 @@ INI;
     'restore requires explicit credentials and indexed database allowlist' => static function () use ($database, $restoreSettings, $withConfig): void {
         foreach ([
             'restore-enabled = true',
+            'restore-drill = true',
             str_replace('localhost-password = ""', '', $restoreSettings),
             str_replace('localhost-username = restore_user', '', $restoreSettings),
             str_replace("restore-databases[] = inventory\nrestore-databases[] = orders", 'restore-databases = inventory', $restoreSettings),
