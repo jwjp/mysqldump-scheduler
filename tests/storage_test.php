@@ -82,4 +82,73 @@ return [
             removeTree($root);
         }
     },
+    'storage compresses a dump, checks it, and deletes only its temporary SQL' => function (): void {
+        $root = tempDir();
+        try {
+            $storage = new BackupStorage($root);
+            $storage->begin();
+            $filename = 'dump-001-source-app.sql.gz';
+            $sql = "-- fixture\nSELECT 1;\n";
+            file_put_contents($storage->dumpPartial($filename), $sql);
+            $archived = $storage->publish($filename);
+            assertTrue(str_ends_with($archived, '.sql.gz'));
+            assertSameValue("\x1f\x8b", substr((string) file_get_contents($archived), 0, 2));
+            assertSameValue([], glob($root . '/sql_storage/*/*/*.sql'));
+            $plain = $storage->readableSql($filename);
+            assertSameValue($sql, file_get_contents($plain));
+            $storage->releaseRead($plain);
+            assertTrue(!is_file($plain));
+            $storage->releaseRead($archived);
+            assertTrue(is_file($archived));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'retention deletes expired compressed runs and verify reports checksum state' => function (): void {
+        $root = tempDir();
+        try {
+            $run = $root . '/sql_storage/20000101/010101-000000000000000a';
+            mkdir($run, 0700, true);
+            $body = 'compressed-looking-bytes';
+            file_put_contents($run . '/dump-001-source-app.sql.gz', $body);
+            $hash = hash('sha256', $body);
+            file_put_contents($run . '/manifest.json', json_encode([
+                'schema' => 1, 'runId' => '010101-000000000000000a', 'status' => 'success',
+                'completedAt' => '2000-01-01T00:00:00+09:00',
+                'jobs' => [['filename' => 'dump-001-source-app.sql.gz', 'dump' => 'success', 'archive' => 'success', 'restore' => 'disabled', 'sha256' => $hash, 'bytes' => strlen($body)]],
+            ], JSON_THROW_ON_ERROR));
+            $storage = new BackupStorage($root);
+            $verified = $storage->verify();
+            assertSameValue('ok', $verified[0]['result']);
+            $rows = $storage->summaries();
+            assertSameValue('success', $rows[0]['status']);
+            assertSameValue(strlen($body), $rows[0]['bytes']);
+            file_put_contents($run . '/dump-001-source-app.sql.gz', $body . 'x');
+            assertSameValue('mismatch', $storage->verify()[0]['result']);
+            file_put_contents($run . '/dump-001-source-app.sql.gz', $body);
+            $storage->begin();
+            $storage->prune(30);
+            assertTrue(!is_dir($run));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'mirror removes a destination whose checksum does not match' => function (): void {
+        $root = tempDir();
+        $mirror = tempDir();
+        try {
+            $storage = new BackupStorage($root);
+            $storage->begin();
+            $filename = 'dump-001-source-app.sql';
+            file_put_contents($storage->dumpPartial($filename), 'SELECT 1;');
+            $storage->publish($filename);
+            assertThrows(fn() => $storage->mirrorRun($mirror, [
+                'jobs' => [['filename' => $filename, 'archive' => 'success', 'sha256' => str_repeat('ab', 32)]],
+            ]), 'checksum');
+            assertSameValue([], array_values(array_diff(scandir($mirror), ['.', '..'])));
+        } finally {
+            removeTree($root);
+            removeTree($mirror);
+        }
+    },
 ];

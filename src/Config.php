@@ -12,6 +12,7 @@ final class Config
         'mysql-binary', 'mysqldump-binary', 'restore-enabled', 'localhost-host',
         'localhost-port', 'localhost-username', 'localhost-password', 'restore-databases',
         'retention-days', 'process-timeout', 'slack-url', 'slack-timeout', 'slack-ca-bundle', 'ssl-mode',
+        'compress', 'mirror-directory', 'min-free-megabytes', 'log-max-bytes', 'log-keep',
     ];
 
     private const SSL_MODES = ['REQUIRED', 'PREFERRED', 'DISABLED'];
@@ -118,6 +119,25 @@ final class Config
         return new self($root, $settings, $jobs);
     }
 
+    /** Limit a run or probe to one configured source, or one source/database pair. */
+    public function only(string $selector): self
+    {
+        $parts = explode('/', $selector, 2);
+        $jobs = array_values(array_filter(
+            $this->jobs,
+            static function (array $job) use ($parts): bool {
+                if ($job['source'] !== $parts[0]) {
+                    return false;
+                }
+                return !isset($parts[1]) || $job['database'] === $parts[1];
+            }
+        ));
+        if ($jobs === []) {
+            throw new InvalidArgumentException('The --only selector does not match any configured database.');
+        }
+        return new self($this->rootPath, $this->settings, $jobs);
+    }
+
     private static function readIni(string $path, string $label): array
     {
         $contents = @file_get_contents($path);
@@ -219,6 +239,15 @@ final class Config
             throw new InvalidArgumentException('settings.ini: ssl-mode must be one of ' . implode(', ', self::SSL_MODES) . '.');
         }
 
+        $compress = self::boolean($input, 'compress', false, $context);
+        if ($compress && !extension_loaded('zlib')) {
+            throw new InvalidArgumentException('settings.ini: compress requires the PHP zlib extension.');
+        }
+        $mirror = self::string($input, 'mirror-directory', $context, true, '');
+        if ($mirror !== '') {
+            $mirror = self::mirrorDirectory($root, $mirror);
+        }
+
         $mysql = self::string($input, 'mysql-binary', $context, false, PHP_OS_FAMILY === 'Windows' ? 'mysql.exe' : 'mysql');
         $mysqldump = self::string($input, 'mysqldump-binary', $context, false, PHP_OS_FAMILY === 'Windows' ? 'mysqldump.exe' : 'mysqldump');
         return [
@@ -240,6 +269,11 @@ final class Config
             'slack-timeout' => self::integer($input, 'slack-timeout', 10, 1, 60, $context),
             'slack-ca-bundle' => $caBundle,
             'ssl-mode' => $sslMode,
+            'compress' => $compress,
+            'mirror-directory' => $mirror,
+            'min-free-megabytes' => self::integer($input, 'min-free-megabytes', 0, 0, 100000000, $context),
+            'log-max-bytes' => self::integer($input, 'log-max-bytes', 10485760, 256, 1073741824, $context),
+            'log-keep' => self::integer($input, 'log-keep', 5, 1, 50, $context),
         ];
     }
 
@@ -322,6 +356,36 @@ final class Config
     private static function isLoopback(string $host): bool
     {
         return in_array(strtolower($host), ['localhost', '127.0.0.1', '::1'], true);
+    }
+
+    private static function mirrorDirectory(string $root, string $path): string
+    {
+        $configured = self::resolvePath($root, $path);
+        if (is_link($configured)) {
+            throw new InvalidArgumentException('settings.ini: mirror-directory must be a real directory, not a link.');
+        }
+        $resolved = realpath($configured);
+        if ($resolved === false || !is_dir($resolved)) {
+            throw new InvalidArgumentException('settings.ini: mirror-directory must be an existing directory.');
+        }
+        if (self::pathsOverlap($root, $resolved)) {
+            throw new InvalidArgumentException('settings.ini: mirror-directory must be outside the configuration directory.');
+        }
+        return $resolved;
+    }
+
+    private static function pathsOverlap(string $left, string $right): bool
+    {
+        $normalize = static function (string $path): string {
+            $path = rtrim(str_replace('\\', '/', $path), '/');
+            return PHP_OS_FAMILY === 'Windows' ? strtolower($path) : $path;
+        };
+        $left = $normalize($left);
+        $right = $normalize($right);
+        if ($left === $right) {
+            return true;
+        }
+        return str_starts_with($right . '/', $left . '/') || str_starts_with($left . '/', $right . '/');
     }
 
     private static function resolveExecutable(string $root, string $path): string

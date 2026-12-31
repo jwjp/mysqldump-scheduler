@@ -15,6 +15,7 @@ database[0] = inventory
 database[2] = orders
 ignore-table[2] = cache, queue
 INI;
+$database = str_replace("\r\n", "\n", $database);
 
 $withConfig = static function (string $settings, string $sources, callable $check, ?callable $prepare = null): void {
     $root = tempDir();
@@ -37,6 +38,7 @@ localhost-password = ""
 restore-databases[] = inventory
 restore-databases[] = orders
 INI;
+$restoreSettings = str_replace("\r\n", "\n", $restoreSettings);
 
 return [
     'raw quoted credentials do not hide later duplicate settings' => static function () use ($withConfig): void {
@@ -77,6 +79,11 @@ INI;
             assertSameValue(30, $config->settings['retention-days']);
             assertSameValue(3600, $config->settings['process-timeout']);
             assertSameValue(10, $config->settings['slack-timeout']);
+            assertSameValue(false, $config->settings['compress']);
+            assertSameValue('', $config->settings['mirror-directory']);
+            assertSameValue(0, $config->settings['min-free-megabytes']);
+            assertSameValue(10485760, $config->settings['log-max-bytes']);
+            assertSameValue(5, $config->settings['log-keep']);
             assertSameValue('primary', $config->jobs[0]['source']);
             assertSameValue(3306, $config->jobs[0]['connection']['port']);
             assertSameValue([], $config->jobs[0]['ignoreTables']);
@@ -150,7 +157,8 @@ INI;
             'retention-days = 0', 'retention-days = 36501', 'retention-days = 1.5',
             'process-timeout = 86401', 'process-timeout = 0', 'slack-timeout = 61',
             'localhost-port = 65536', 'localhost-port = nope', 'restore-enabled = perhaps',
-            'restore-enabled[] = false',
+            'restore-enabled[] = false', 'compress = perhaps', 'min-free-megabytes = 100000001',
+            'log-keep = 0', 'log-keep = 51', 'log-max-bytes = 255',
         ] as $settings) {
             $withConfig($settings, $database, static function ($root): void {
                 assertThrows(static fn () => Config::load($root), 'settings.ini');
@@ -292,5 +300,30 @@ database[0] = inventory
         $withConfig('slack-ca-bundle = missing.pem', $database, static function ($root): void {
             assertThrows(static fn () => Config::load($root), 'slack-ca-bundle');
         });
+    },
+    'only selects one source or one database and rejects unknown selectors' => static function () use ($database, $withConfig): void {
+        $withConfig('slack-url = ""', $database, static function ($root): void {
+            assertSameValue(['orders'], array_map(static fn(array $job): string => $job['database'], Config::load($root)->only('primary/orders')->jobs));
+            assertSameValue(2, count(Config::load($root)->only('primary')->jobs));
+            assertThrows(static fn () => Config::load($root)->only('primary/missing'), 'does not match');
+            assertThrows(static fn () => Config::load($root)->only('other'), 'does not match');
+        });
+    },
+    'mirror directory must already exist outside the configuration directory' => static function () use ($database): void {
+        $root = tempDir();
+        $mirror = tempDir();
+        try {
+            file_put_contents($root . '/database.ini', $database);
+            file_put_contents($root . '/settings.ini', 'mirror-directory = "' . str_replace('\\', '/', $mirror) . '"');
+            assertSameValue(realpath($mirror), Config::load($root)->settings['mirror-directory']);
+            file_put_contents($root . '/settings.ini', "mirror-directory = mirror\n");
+            mkdir($root . '/mirror');
+            assertThrows(static fn () => Config::load($root), 'outside');
+            file_put_contents($root . '/settings.ini', "mirror-directory = missing-mirror\n");
+            assertThrows(static fn () => Config::load($root), 'existing directory');
+        } finally {
+            removeTree($root);
+            removeTree($mirror);
+        }
     },
 ];

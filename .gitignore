@@ -2,6 +2,8 @@ database.ini
 settings.ini
 *.sql
 *.sql.partial
+*.sql.gz
+*.sql.gz.partial
 sql_storage/
 logs/
 .mysqldump.lock

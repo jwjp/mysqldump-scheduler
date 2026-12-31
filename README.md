@@ -1,6 +1,6 @@
 # MySQL Backup Scheduler
 
-A PHP CLI tool for Windows Task Scheduler. It backs up databases from multiple MySQL servers to SQL files and can optionally restore them to a dedicated local MySQL server. Execution results and errors are recorded in files, with optional Slack notifications.
+A PHP CLI tool for Windows Task Scheduler, WSL, and Linux. It backs up databases from multiple MySQL servers to SQL files and can optionally restore them to a dedicated local MySQL server. Each archived dump gets a SHA-256 checksum. Execution results and errors are recorded in files, with optional Slack notifications. Dumps can be gzip-compressed, and a successful run can be copied to a second directory.
 
 **The default behavior is to create SQL backups only.** Local restoration requires both `restore-enabled = true` and an explicit list of databases allowed for restoration. When enabled, restoration deletes each target database with `DROP DATABASE` and recreates it.
 
@@ -21,7 +21,7 @@ Copy-Item .\settings.ini.example .\settings.ini
 php.exe .\MySQLDump.php --check
 ```
 
-`--check` validates configuration only. It does not connect to databases, send Slack requests, or create directories, logs, or backup files. Connectivity, account permissions, and successful dumping and restoration must therefore be verified separately.
+`--check` validates configuration only. It does not connect to databases, send Slack requests, or create directories, logs, or backup files. Use `--probe` to test connectivity and, when restoration is enabled, server identity. Account permissions and a successful dump still have to be verified with a real backup.
 
 ## Usage
 
@@ -35,6 +35,17 @@ php.exe .\MySQLDump.php --config-dir="D:\MySQL Backups"
 # Validate configuration only
 php.exe .\MySQLDump.php --config-dir="D:\MySQL Backups" --check
 
+# Connect, and compare server identities when restore is enabled, without dumping
+php.exe .\MySQLDump.php --probe
+
+# Show recorded runs, or recompute checksums. Neither command takes the lock.
+php.exe .\MySQLDump.php --list
+php.exe .\MySQLDump.php --verify
+
+# Back up one source, or one database on that source
+php.exe .\MySQLDump.php --only=source01
+php.exe .\MySQLDump.php --only=source01/app
+
 # Show help
 php.exe .\MySQLDump.php --help
 ```
@@ -43,10 +54,14 @@ The configuration directory must contain `database.ini` and `settings.ini`. Back
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Complete success, or successful help output or configuration validation |
-| `1` | Configuration, backup, restoration, file storage or cleanup, logging, or Slack notification error |
+| `0` | Complete success, a clean checksum report, a run listing, or successful help output or configuration validation |
+| `1` | Configuration, backup, restoration, file storage or cleanup, logging, Slack notification, probe, or checksum verification error |
 | `2` | Invalid CLI arguments |
-| `3` | Another execution is already using the same configuration directory |
+| `3` | Another backup or probe is already using the same configuration directory |
+
+`--list` and `--verify` only read `sql_storage`. They do not load `database.ini`, send notifications, or take the lock, so a broken configuration file does not hide existing backups. `--list` exits `0` even when older runs failed; it is a report. `--verify` exits `1` when an archived file is missing, unreadable, unexpected, or different from the SHA-256 stored in its manifest. Archives created before checksums existed are reported as legacy and do not by themselves fail the command.
+
+`--probe` opens a connection to each selected source and runs `SELECT @@version`. When restoration is enabled it also connects to the local target and refuses the same `server_uuid` used by a backup. It does not dump data, and a successful probe does not prove that the account can read every table. Probe writes `logs/scheduler.log` and takes the same lock as a backup. `--only` limits `--check`, `--probe`, and a backup to one source or to `source/database`. It does not change `--list` or `--verify`.
 
 ## Remote database configuration
 
@@ -88,6 +103,11 @@ See [settings.ini.example](settings.ini.example) for a complete example.
 | `restore-databases[]` | Explicit list of databases allowed for restoration; required when restoration is enabled |
 | `retention-days` | `30`; retention period for successful executions, in days |
 | `process-timeout` | `3600`; timeout for an external process, in seconds |
+| `compress` | `false`; gzip the archived dump. Restore inflates it automatically |
+| `mirror-directory` | Empty; copy a fully successful run into this existing directory, which must be outside the configuration directory |
+| `min-free-megabytes` | `0`; refuse to start when the configuration volume has less free space. This does not predict the dump size |
+| `log-max-bytes` | `10485760`; rotate `logs/scheduler.log` after this many bytes |
+| `log-keep` | `5`; number of rotated logs to keep |
 | `ssl-mode` | `REQUIRED`; encryption for non-loopback sources: `REQUIRED`, `PREFERRED`, or `DISABLED`. `REQUIRED` does not verify the server certificate |
 | `slack-url` | Optional; Slack notifications are disabled when omitted |
 | `slack-timeout` | `10`; timeout for each Slack request, in seconds |
@@ -138,12 +158,15 @@ configuration-directory/
          └─ manifest.json
 ```
 
-- Each execution creates a unique directory, so rerunning the tool on the same day does not overwrite earlier backups. SQL filenames also include a job sequence number to prevent collisions between source and database name combinations.
-- Dumps are written to `.sql.partial` files. After a successful dump, the file is finalized as `.sql` before restoration begins. Failed dumps remain as `.sql.partial` files and are never restored. A failure to store the completed file also counts as a job failure.
+With `compress = true`, the archived name is `dump-001-source01-app.sql.gz`. The checksum in the manifest is of that stored file, not of the inflated SQL.
+
+- Each execution creates a unique directory, so rerunning the tool on the same day does not overwrite earlier backups. SQL filenames also include a job sequence number to prevent collisions between source and database name combinations. `--only` starts numbering again at `001` for the databases included in that run.
+- Dumps are written to `.sql.partial` files. After a successful dump, the file is finalized as `.sql` (or gzip-compressed and finalized as `.sql.gz`) before restoration begins. Compression keeps the plain partial until a full read of the gzip data succeeds. Failed dumps remain as partial files and are never restored. A failure to store the completed file also counts as a job failure.
+- The manifest records `sha256`, byte size, and phase timings for each archived dump. Restoration recomputes the checksum first and refuses to continue when it differs. `--verify` checks the same value later without connecting to MySQL.
 - Each execution records its results in `manifest.json` and `logs/scheduler.log`. Review these records alongside the SQL files.
 - The `.mysqldump.lock` file prevents simultaneous executions using the same configuration directory. Do not manually delete the lock file while an execution is running.
 - Automatic cleanup runs once, only after the current execution's backups, file storage, enabled restoration, and start notification have all succeeded. It considers only executions whose date directories are outside the retention period and whose manifests record complete success. Failed or incomplete executions, files from the previous storage layout, unrecorded files, and symbolic links are not automatically deleted. The default 30-day retention keeps the most recent 30 calendar dates, including today.
-- Failed executions remain on disk. Monitor storage usage and inspect them before removing them manually. This tool does not compress backups or replicate them to another device.
+- Failed executions remain on disk. Monitor storage usage and inspect them before removing them manually. `--list` prints their status and size. Set `compress = true` to store gzip data, and set `mirror-directory` to copy a run whose dumps and restores all succeeded. The mirror is checksum-verified as it is written. A failed copy is removed when that is possible, and the primary manifest records `mirror = failed`. Retention does not delete files in the mirror directory.
 
 Dumps include stored procedures, functions, events, and triggers, and use `--set-gtid-purged=OFF`. The `--single-transaction` option provides a consistent read of InnoDB data. Nontransactional tables and schema changes during a dump have limitations. Databases are dumped sequentially, so snapshots of multiple databases are not guaranteed to represent the same point in time. See the [MySQL mysqldump documentation](https://dev.mysql.com/doc/refman/8.4/en/mysqldump.html) for these limitations.
 
@@ -155,7 +178,7 @@ Dumps include stored procedures, functions, events, and triggers, and use `--set
 4. Configure the task's multiple-instance policy so that it does not start a new instance while one is running. The tool also applies its own lock per configuration directory.
 5. Check the task's last run result and `logs/scheduler.log`.
 
-The batch file locates the PHP script through `%~dp0`, so you do not need to set a specific starting directory or add `cd`. It forwards arguments to PHP and returns PHP's exit code unchanged. By default, it uses `php.exe` from PATH. To select another PHP executable, set the task account's `PHP_BINARY` environment variable to its absolute path.
+The batch file locates the PHP script through `%~dp0`, so you do not need to set a specific starting directory or add `cd`. It forwards arguments to PHP and returns PHP's exit code unchanged. By default, it uses `php.exe` from PATH. To select another PHP executable, set the task account's `PHP_BINARY` environment variable to its absolute path. On WSL or Linux, `mysqldump.sh` does the same and honors `PHP_BINARY`.
 
 ```powershell
 # Select the PHP executable for a batch run from the current PowerShell session

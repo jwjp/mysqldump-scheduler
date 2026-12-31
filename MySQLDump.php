@@ -15,32 +15,124 @@ if (PHP_SAPI !== 'cli' || realpath($_SERVER['SCRIPT_FILENAME'] ?? '') !== __FILE
 
 date_default_timezone_set('Asia/Seoul');
 $rootPath = __DIR__;
-$check = false;
+$mode = 'run';
+$only = null;
 foreach (array_slice($argv, 1) as $argument) {
     if ($argument === '--help' || $argument === '-h') {
-        echo "Usage: php MySQLDump.php [--config-dir=PATH] [--check]\n";
-        echo "--check validates configuration without connecting to MySQL or Slack.\n";
+        echo "Usage: php MySQLDump.php [--config-dir=PATH] [--check|--list|--verify|--probe] [--only=SOURCE[/DATABASE]]\n";
+        echo "--check    Validate configuration without connecting or writing backups.\n";
+        echo "--list     Show recorded backup runs. Read-only, and does not take the lock.\n";
+        echo "--verify   Recompute SHA-256 checksums for archived dumps. Read-only.\n";
+        echo "--probe    Connect to each selected server without dumping data.\n";
+        echo "--only     Limit a backup, --check, or --probe to one source or source/database.\n";
         exit(0);
     }
-    if ($argument === '--check') {
-        $check = true;
-    } elseif (str_starts_with($argument, '--config-dir=') && strlen($argument) > 13) {
-        $rootPath = substr($argument, 13);
-    } else {
-        fwrite(STDERR, "Unknown or invalid argument. Use --help.\n");
-        exit(2);
+    if (in_array($argument, ['--check', '--list', '--verify', '--probe'], true)) {
+        if ($mode !== 'run') {
+            fwrite(STDERR, "Use only one of --check, --list, --verify, or --probe.\n");
+            exit(2);
+        }
+        $mode = substr($argument, 2);
+        continue;
     }
+    if (str_starts_with($argument, '--only=') && strlen($argument) > 7) {
+        if ($only !== null) {
+            fwrite(STDERR, "Unknown or invalid argument. Use --help.\n");
+            exit(2);
+        }
+        $only = substr($argument, 7);
+        continue;
+    }
+    if (str_starts_with($argument, '--config-dir=') && strlen($argument) > 13) {
+        $rootPath = substr($argument, 13);
+        continue;
+    }
+    fwrite(STDERR, "Unknown or invalid argument. Use --help.\n");
+    exit(2);
+}
+
+if ($only !== null && !preg_match('/^[A-Za-z0-9][A-Za-z0-9_-]{0,63}(?:\/[A-Za-z0-9_][A-Za-z0-9_$-]{0,63})?$/D', $only)) {
+    fwrite(STDERR, "The --only selector must be SOURCE or SOURCE/DATABASE.\n");
+    exit(2);
+}
+if ($only !== null && in_array($mode, ['list', 'verify'], true)) {
+    fwrite(STDERR, "--only cannot be combined with --list or --verify.\n");
+    exit(2);
 }
 
 try {
+    if ($mode === 'list' || $mode === 'verify') {
+        $root = realpath($rootPath);
+        if ($root === false || !is_dir($root)) {
+            throw new InvalidArgumentException('The configuration root must be an existing directory.');
+        }
+        $storage = new MySQLDumpScheduler\BackupStorage($root);
+        exit($mode === 'list' ? renderList($storage->summaries()) : renderVerify($storage->verify()));
+    }
+
     $config = MySQLDumpScheduler\Config::load($rootPath);
-    if ($check) {
-        echo sprintf("Configuration OK: %d database(s), restore %s.\n", count($config->jobs),
-            $config->settings['restore-enabled'] ? 'enabled' : 'disabled');
+    if ($only !== null) {
+        $config = $config->only($only);
+    }
+    if ($mode === 'check') {
+        echo sprintf("Configuration OK: %d database(s), restore %s, compression %s, mirror %s.\n", count($config->jobs),
+            $config->settings['restore-enabled'] ? 'enabled' : 'disabled',
+            $config->settings['compress'] ? 'enabled' : 'disabled',
+            $config->settings['mirror-directory'] !== '' ? 'enabled' : 'disabled');
         exit(0);
     }
-    exit((new MySQLDumpScheduler\Scheduler($config))->run());
+    $scheduler = new MySQLDumpScheduler\Scheduler($config);
+    exit($mode === 'probe' ? $scheduler->probe() : $scheduler->run());
+} catch (InvalidArgumentException $error) {
+    fwrite(STDERR, $error->getMessage() . PHP_EOL);
+    exit(str_starts_with($error->getMessage(), 'The --only') ? 2 : 1);
 } catch (Throwable $error) {
     fwrite(STDERR, $error->getMessage() . PHP_EOL);
     exit(1);
+}
+
+function renderList(array $rows): int
+{
+    if ($rows === []) {
+        echo "No backup runs found.\n";
+        return 0;
+    }
+    echo sprintf("%-8s  %-23s  %-10s  %-7s  %12s  %8s  %s\n", 'DATE', 'RUN ID', 'STATUS', 'JOBS', 'BYTES', 'ELAPSED', 'COMPLETED');
+    $bytes = 0;
+    $failed = 0;
+    foreach ($rows as $row) {
+        $bytes += $row['bytes'];
+        if ($row['status'] !== 'success') {
+            $failed++;
+        }
+        echo sprintf("%-8s  %-23s  %-10s  %3d/%-3d  %12d  %8s  %s\n",
+            $row['date'], $row['runId'], $row['status'], $row['succeeded'], $row['jobs'], $row['bytes'],
+            $row['elapsedSeconds'] === null ? '-' : $row['elapsedSeconds'] . 's', $row['completedAt'] ?? '-');
+    }
+    echo sprintf("%d run(s), %d not successful. Recorded archive bytes: %d. Failed runs are kept until removed manually.\n",
+        count($rows), $failed, $bytes);
+    return 0;
+}
+
+function renderVerify(array $results): int
+{
+    if ($results === []) {
+        echo "No archived dumps to verify.\n";
+        return 0;
+    }
+    $problems = 0;
+    $checked = 0;
+    $legacy = 0;
+    foreach ($results as $result) {
+        if ($result['result'] === 'legacy') {
+            $legacy++;
+        } elseif ($result['result'] === 'ok') {
+            $checked++;
+        } else {
+            $problems++;
+        }
+        echo sprintf("%-10s  %s  %s\n", $result['result'], $result['runId'], $result['filename']);
+    }
+    echo sprintf("Verified %d file(s), %d problem(s), %d legacy file(s) without a checksum.\n", $checked, $problems, $legacy);
+    return $problems === 0 ? 0 : 1;
 }

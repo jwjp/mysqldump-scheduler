@@ -61,13 +61,14 @@ return [
             assertSameValue(false, $data['loginFileExists']);
             assertSameValue(dirname($runner->credentialsPath), dirname($data['loginFile']));
             // Golden option-file text includes backslash, quote, #, ;, tab, CR/LF and edge spaces.
-            $expected = <<<'CNF'
+            // Source checkouts on Windows may use CRLF. The option file always uses LF.
+            $expected = str_replace("\r\n", "\n", <<<'CNF'
 [client]
 host="127.0.0.1"
 port=3307
 user="backup user"
 password=" leading \\\"#;\tline\r\nend "
-CNF;
+CNF);
             $expected .= "\n";
             assertSameValue(hash('sha256', $expected), $data['optionsHash']);
             assertTrue(!str_contains(implode(' ', $runner->clientArguments), $password), 'The password must not enter argv.');
@@ -88,13 +89,13 @@ CNF;
         $connection = ['ssl-mode' => 'REQUIRED'] + runnerConnection();
         $result = $runner->run(['runner-fixture', 'inspect'], $connection, null, 10);
         $data = json_decode($result['stdout'], true, 512, JSON_THROW_ON_ERROR);
-        $expected = "[client]
+        $expected = str_replace("\r\n", "\n", "[client]
 host=\"127.0.0.1\"
 port=3307
 user=\"backup user\"
 password=\"fixture-secret\"
 ssl-mode=REQUIRED
-";
+");
         assertSameValue(hash('sha256', $expected), $data['optionsHash']);
     },
     'runner consumes concurrent stdout and stderr without pipe deadlock' => function (): void {

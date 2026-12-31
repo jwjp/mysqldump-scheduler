@@ -49,7 +49,62 @@ return [
             [$code, $out, $err] = runCliFixture(['--help'], $root);
             assertSameValue(0, $code);
             assertTrue(str_contains($out, '--check'));
+            assertTrue(str_contains($out, '--verify'));
             assertSameValue('', $err);
+            [$code] = runCliFixture(['--list', '--probe'], $root);
+            assertSameValue(2, $code);
+            [$code] = runCliFixture(['--only=../secret'], $root);
+            assertSameValue(2, $code);
+        } finally {
+            removeTree($root);
+        }
+    },
+    'CLI lists and verifies archives without reading configuration' => function (): void {
+        $root = tempDir();
+        try {
+            file_put_contents($root . '/settings.ini', "this is not valid ini [\n");
+            [$code, $out] = runCliFixture(['--config-dir=' . $root, '--list'], $root);
+            assertSameValue(0, $code);
+            assertTrue(str_contains($out, 'No backup runs found.'));
+            $run = $root . '/sql_storage/20000101/010101-0000000000000001';
+            mkdir($run, 0700, true);
+            $body = 'SELECT 1;';
+            file_put_contents($run . '/dump-001-source-app.sql', $body);
+            file_put_contents($run . '/manifest.json', json_encode([
+                'schema' => 1, 'status' => 'success', 'runId' => '010101-0000000000000001',
+                'completedAt' => '2000-01-01T00:00:00+09:00', 'elapsedSeconds' => 3,
+                'jobs' => [['filename' => 'dump-001-source-app.sql', 'dump' => 'success', 'archive' => 'success', 'restore' => 'disabled', 'bytes' => strlen($body), 'sha256' => hash('sha256', $body)]],
+            ], JSON_THROW_ON_ERROR));
+            [$code, $out] = runCliFixture(['--config-dir=' . $root, '--verify'], $root);
+            assertSameValue(0, $code);
+            assertTrue(str_contains($out, 'ok'));
+            [$code, $out] = runCliFixture(['--config-dir=' . $root, '--list'], $root);
+            assertSameValue(0, $code);
+            assertTrue(str_contains($out, '010101-0000000000000001'));
+            assertTrue(str_contains($out, 'success'));
+            file_put_contents($run . '/dump-001-source-app.sql', $body . 'changed');
+            [$code, $out] = runCliFixture(['--config-dir=' . $root, '--verify'], $root);
+            assertSameValue(1, $code);
+            assertTrue(str_contains($out, 'mismatch'));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'CLI check can limit the reported databases to one selector' => function (): void {
+        $root = tempDir();
+        try {
+            $configPath = $root . '/config';
+            mkdir($configPath);
+            copy(dirname(__DIR__) . '/database.ini.example', $configPath . '/database.ini');
+            copy(dirname(__DIR__) . '/settings.ini.example', $configPath . '/settings.ini');
+            [$code, $out, $err] = runCliFixture(['--config-dir=' . $configPath, '--check', '--only=source01/app'], $root);
+            assertSameValue(0, $code);
+            assertSameValue('', $err);
+            assertTrue(str_contains($out, '1 database(s)'));
+            [$code] = runCliFixture(['--config-dir=' . $configPath, '--check', '--only=source01/missing'], $root);
+            assertSameValue(2, $code);
+            [$code] = runCliFixture(['--config-dir=' . $configPath, '--list', '--only=source01'], $root);
+            assertSameValue(2, $code);
         } finally {
             removeTree($root);
         }
