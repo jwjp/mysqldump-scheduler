@@ -9,7 +9,7 @@ use RuntimeException;
 /** Runs MySQL clients without a shell or passwords in their command lines. */
 class ProcessRunner
 {
-    private const SSL_MODES = ['REQUIRED', 'PREFERRED', 'DISABLED'];
+    private const SSL_MODES = ['REQUIRED', 'PREFERRED', 'DISABLED', 'VERIFY_CA', 'VERIFY_IDENTITY'];
     private const OUTPUT_LIMIT = 65536;
 
     /** @return array{exitCode: int, stdout: string, stderr: string} */
@@ -52,7 +52,8 @@ class ProcessRunner
                 . 'port=' . $connection['port'] . "\n"
                 . 'user=' . $this->quoteOption($connection['username']) . "\n"
                 . 'password=' . $this->quoteOption($connection['password']) . "\n"
-                . (isset($connection['ssl-mode']) ? 'ssl-mode=' . $connection['ssl-mode'] . "\n" : '');
+                . (isset($connection['ssl-mode']) ? 'ssl-mode=' . $connection['ssl-mode'] . "\n" : '')
+                . (isset($connection['ssl-ca']) && $connection['ssl-ca'] !== '' ? 'ssl-ca=' . $this->quoteOption($connection['ssl-ca']) . "\n" : '');
             $file = @fopen($credentials, 'x+b');
             if ($file === false) {
                 throw new RuntimeException('Unable to create the private client option file.');
@@ -97,8 +98,16 @@ class ProcessRunner
         if (!isset($connection['port']) || !is_int($connection['port']) || $connection['port'] < 1 || $connection['port'] > 65535) {
             throw new RuntimeException('The client port must be between 1 and 65535.');
         }
-        if (isset($connection['ssl-mode']) && !in_array($connection['ssl-mode'], self::SSL_MODES, true)) {
+        $sslMode = $connection['ssl-mode'] ?? null;
+        if ($sslMode !== null && !in_array($sslMode, self::SSL_MODES, true)) {
             throw new RuntimeException('The client connection contains an invalid ssl-mode.');
+        }
+        if (array_key_exists('ssl-ca', $connection) && (!is_string($connection['ssl-ca']) || str_contains($connection['ssl-ca'], "\0"))) {
+            throw new RuntimeException('The client connection contains an invalid ssl-ca.');
+        }
+        if (in_array($sslMode, ['VERIFY_CA', 'VERIFY_IDENTITY'], true)
+            && (!isset($connection['ssl-ca']) || $connection['ssl-ca'] === '')) {
+            throw new RuntimeException('VERIFY_CA and VERIFY_IDENTITY require ssl-ca.');
         }
         if ($timeoutSeconds < 1) {
             throw new RuntimeException('The process timeout must be positive.');

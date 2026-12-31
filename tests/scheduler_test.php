@@ -621,6 +621,42 @@ return [
             removeTree($root);
         }
     },
+    'health fails when the newest backup failed even if a recent success exists' => function (): void {
+        $root = tempDir();
+        try {
+            $config = schedulerConfig($root);
+            $date = $root . '/sql_storage/' . date('Ymd');
+            $success = $date . '/120000-0000000000000001';
+            $failed = $date . '/130000-0000000000000002';
+            mkdir($success, 0700, true);
+            mkdir($failed, 0700, true);
+            file_put_contents($success . '/manifest.json', json_encode([
+                'schema' => 1, 'status' => 'success', 'runId' => '120000-0000000000000001',
+                'completedAt' => date(DATE_ATOM), 'jobs' => [],
+            ], JSON_THROW_ON_ERROR));
+            file_put_contents($failed . '/manifest.json', json_encode([
+                'schema' => 1, 'status' => 'failed', 'runId' => '130000-0000000000000002', 'jobs' => [],
+            ], JSON_THROW_ON_ERROR));
+            ob_start();
+            try {
+                $code = (new Scheduler($config))->health();
+                $out = (string) ob_get_contents();
+            } finally {
+                ob_end_clean();
+            }
+            assertSameValue(5, $code);
+            assertTrue(str_contains($out, '130000-0000000000000002'));
+            assertTrue(str_contains($out, 'failed'));
+            assertTrue(str_contains($out, '120000-0000000000000001'));
+            $manifest = json_decode((string) file_get_contents($failed . '/manifest.json'), true, 512, JSON_THROW_ON_ERROR);
+            $manifest['status'] = 'running';
+            file_put_contents($failed . '/manifest.json', json_encode($manifest, JSON_THROW_ON_ERROR));
+            assertSameValue(0, (new Scheduler($config))->health());
+            assertTrue(!is_dir($root . '/logs'));
+        } finally {
+            removeTree($root);
+        }
+    },
     'anomaly check passes the first run and a drop that stays at the ratio' => function (): void {
         $root = tempDir();
         try {

@@ -42,12 +42,15 @@ php.exe .\MySQLDump.php --probe
 php.exe .\MySQLDump.php --list
 php.exe .\MySQLDump.php --verify
 
-# Exit 5 when the newest successful backup is missing or older than health-max-age-hours.
-# When slack-url is set, that failure is also sent to Slack.
+# Exit 5 when the newest backup failed, or the newest success is missing or older than health-max-age-hours.
+# A run still marked running is left alone. When slack-url is set, a failure is also sent to Slack.
 php.exe .\MySQLDump.php --health
 
 # Delete expired successful copies in the configured mirror. This does not run during a backup.
 php.exe .\MySQLDump.php --prune-mirror
+
+# Delete expired failed backups and partial files. Successes are kept. This does not run during a backup.
+php.exe .\MySQLDump.php --prune-failed
 
 # Import the newest successful backup into scratch databases, then drop those databases.
 php.exe .\MySQLDump.php --drill
@@ -67,18 +70,18 @@ The configuration directory must contain `database.ini` and `settings.ini`. Back
 
 | Exit code | Meaning |
 | --- | --- |
-| `0` | Complete success, including notifications. Also a clean checksum report, a run listing, a fresh `--health` result, a mirror prune, or successful help output or configuration validation |
-| `1` | Configuration, backup, restoration, drill, anomaly, file storage or cleanup, logging, probe, mirror prune, or checksum verification error |
+| `0` | Complete success, including notifications. Also a clean checksum report, a run listing, a fresh `--health` result, a mirror prune, a failed-run prune, or successful help output or configuration validation |
+| `1` | Configuration, backup, restoration, drill, anomaly, file storage or cleanup, logging, probe, mirror prune, failed-run prune, or checksum verification error |
 | `2` | Invalid CLI arguments |
-| `3` | Another backup, probe, drill, archived restore, or mirror prune is already using the same configuration directory |
+| `3` | Another backup, probe, drill, archived restore, mirror prune, or failed-run prune is already using the same configuration directory |
 | `4` | Dumps, restores, drill, mirror, and retention succeeded, but a Slack notification failed. The manifest status stays `success` |
-| `5` | `--health` found no successful backup, an unreadable completion time, or a backup older than `health-max-age-hours`. The code stays `5` when the Slack notice fails |
+| `5` | `--health` found a failed or unusable newest backup, no successful backup, an unreadable completion time, or a backup older than `health-max-age-hours`. A run still marked running does not fail the check by itself. The code stays `5` when the Slack notice fails |
 
 `--list` only reads `sql_storage`. It does not load configuration, send notifications, or take the lock. `--verify` always recomputes checksums from `sql_storage`, including when `settings.ini` or `database.ini` cannot be loaded, and then prints that encryption was not checked. When configuration loads and `encrypt` is true, a matching checksum is followed by authentication of each `.enc` file. A `.sql.gz.enc` file must also inflate to a non-empty dump. A wrong key is reported as `auth`. A checksum mismatch is not decrypted. `--list` exits `0` even when older runs failed; it is a report. `--verify` exits `1` when an archived file is missing, unreadable, unexpected, different from its SHA-256, or fails authentication. Archives created before checksums existed are reported as legacy and do not by themselves fail the command.
 
-`--health` loads `settings.ini` so it can read `health-max-age-hours` (default 26, range 1–8760). It does not take the lock, connect to MySQL, or create a log. Exit `0` means the newest manifest with status `success` and a completion time is within the limit. Exit `5` means there is no such backup, its completion time cannot be read, or it is older than the limit. A run whose data succeeded and whose only problem was notification (exit `4`) still counts as success. When the check fails and `slack-url` is set, that message is sent to Slack. A fresh backup does not send it. If Slack cannot be reached, the failure is written to stderr and the exit code remains `5`.
+`--health` loads `settings.ini` so it can read `health-max-age-hours` (default 26, range 1–8760). It does not take the lock, connect to MySQL, or create a log. Exit `5` also happens when the newest run failed or is unusable, even if an older success is inside `health-max-age-hours`. A run still marked `running` is left alone, so a backup in progress does not page. When the newest attempt is `success` or `running`, exit `0` means the newest manifest with status `success` and a completion time is within the limit. Exit `5` also means there is no such backup, its completion time cannot be read, or it is older than the limit. If nothing has succeeded, including when the newest run is still `running`, the message stays that no successful backup is recorded. A run whose data succeeded and whose only problem was notification (exit `4`) still counts as success. When the check fails and `slack-url` is set, that message is sent to Slack. A fresh success does not send it. If Slack cannot be reached, the failure is written to stderr and the exit code remains `5`.
 
-`--probe` opens a connection to each selected source and runs `SELECT @@version`. When restoration or a scratch drill is enabled it also connects to the local target and refuses the same `server_uuid` used by a backup. It does not dump data, and a successful probe does not prove that the account can read every table, view, routine, or event. Probe writes `logs/scheduler.log` and takes the same lock as a backup. `--only` limits `--check`, `--probe`, `--drill`, `--restore-run`, and a backup to one source or to `source/database`. It does not change `--list`, `--verify`, `--health`, or `--prune-mirror`.
+`--probe` opens a connection to each selected source and runs `SELECT @@version`. When restoration or a scratch drill is enabled it also connects to the local target and refuses the same `server_uuid` used by a backup. It does not dump data, and a successful probe does not prove that the account can read every table, view, routine, or event. Probe writes `logs/scheduler.log` and takes the same lock as a backup. `--only` limits `--check`, `--probe`, `--drill`, `--restore-run`, and a backup to one source or to `source/database`. It does not change `--list`, `--verify`, `--health`, `--prune-mirror`, or `--prune-failed`.
 
 `--drill` and `--restore-run` take the lock and write a log. They do not create a new dump, mirror the run, or prune old runs. `--drill` imports the newest successful run into `{database}__drill` on the loopback server, compares base-table counts when both sides can be counted, and always drops that scratch database. `--restore-run` imports one run id onto the real allowlist, which drops those databases. Both require a checksum match and refuse a run that still contains a `.partial` file. If the source server answers, its `server_uuid` must differ from the target. If the source is down, the `server_uuid` recorded in that run's manifest is used instead; a missing value refuses the restore. Use the same `--only` selector the backup used when the run does not contain every database in the current configuration.
 
@@ -127,14 +130,15 @@ See [settings.ini.example](settings.ini.example) for a complete example.
 | `encrypt` | `false`; AES-256-GCM for the stored file. Requires `encrypt-key-file` and the PHP openssl extension |
 | `encrypt-key-file` | Path to 32 raw key bytes, or 64 hex characters. Never commit this file |
 | `restore-drill` | `false`; during a backup, import into `{database}__drill`, compare counts, then drop the scratch database |
-| `health-max-age-hours` | `26`; `--health` fails when the newest successful backup is older than this |
+| `health-max-age-hours` | `26`; `--health` fails when the newest attempt failed or the newest success is older than this. A run still marked running is left alone |
 | `anomaly-check` | `off`; `warn` or `fail` compares the new dump with the previous success. `fail` skips restore and drill |
 | `anomaly-min-percent` | `50`; a count or stored size below this percent of the previous value is a drop. Range 1–100 |
 | `mirror-directory` | Empty; copy a fully successful run into this existing directory, which must be outside the configuration directory |
 | `min-free-megabytes` | `0`; refuse to start when the configuration volume has less free space. This does not predict the dump size |
 | `log-max-bytes` | `10485760`; rotate `logs/scheduler.log` after this many bytes |
 | `log-keep` | `5`; number of rotated logs to keep |
-| `ssl-mode` | `REQUIRED`; encryption for non-loopback sources: `REQUIRED`, `PREFERRED`, or `DISABLED`. `REQUIRED` does not verify the server certificate |
+| `ssl-mode` | `REQUIRED`; encryption for non-loopback sources: `REQUIRED`, `PREFERRED`, `DISABLED`, `VERIFY_CA`, or `VERIFY_IDENTITY`. `REQUIRED` encrypts the connection and does not verify the server certificate. `VERIFY_CA` checks that certificate against `ssl-ca`. `VERIFY_IDENTITY` also checks the hostname. Loopback sources keep the client default |
+| `ssl-ca` | Empty. PEM file required by `VERIFY_CA` and `VERIFY_IDENTITY`. When set, a non-loopback connection also receives it for `REQUIRED`, `PREFERRED`, and `DISABLED` |
 | `slack-url` | Optional; Slack notifications are disabled when omitted |
 | `slack-timeout` | `10`; timeout for each Slack request, in seconds |
 | `slack-ca-bundle` | Optional path to a trusted CA certificate bundle |
@@ -193,7 +197,7 @@ With `compress = true`, the archived name is `dump-001-source01-app.sql.gz`. Wit
 - Each execution records its results in `manifest.json` and `logs/scheduler.log`. Review these records alongside the SQL files.
 - The `.mysqldump.lock` file prevents simultaneous executions using the same configuration directory. Do not manually delete the lock file while an execution is running.
 - Automatic cleanup runs once, only after the current execution's backups, file storage, enabled restoration, and enabled scratch drill have all succeeded. A notification failure does not block cleanup. It considers only executions whose date directories are outside the retention period and whose manifests record complete success. Failed or incomplete executions, files from the previous storage layout, unrecorded files, and symbolic links are not automatically deleted. The default 30-day retention keeps the most recent 30 calendar dates, including today. Encrypted and gzip names are included. A backup does not delete the mirror.
-- Failed executions remain on disk. Monitor storage usage and inspect them before removing them manually. `--list` prints their status and size. Set `compress = true` to store gzip data, and set `mirror-directory` to copy a run whose dumps and restores all succeeded. The mirror is checksum-verified as it is written. A failed copy is removed when that is possible, and the primary manifest records `mirror = failed`. `--prune-mirror` applies the same retention rules to `{mirror}/{YYYYMMDD}/{runId}/`. It takes the lock, writes a log, and refuses to run when `mirror-directory` is empty. It does not need checksum, drill, or anomaly fields, so older successful copies can still be removed. Exit `0` means the command finished, including when nothing was old enough to delete.
+- A backup does not delete failed runs. `--prune-failed` deletes expired failed and abandoned running runs under `sql_storage`, including partial files. It keeps successes and any run that contains an unrecognized file. It takes the lock, writes a log, and exits `0`, including when nothing was old enough to delete. `--list` prints their status and size. Set `compress = true` to store gzip data, and set `mirror-directory` to copy a run whose dumps and restores all succeeded. The mirror is checksum-verified as it is written. A failed copy is removed when that is possible, and the primary manifest records `mirror = failed`. `--prune-mirror` applies the same retention rules to `{mirror}/{YYYYMMDD}/{runId}/`. It takes the lock, writes a log, and refuses to run when `mirror-directory` is empty. It does not need checksum, drill, or anomaly fields, so older successful copies can still be removed. Exit `0` means the command finished, including when nothing was old enough to delete.
 
 Dumps include stored procedures, functions, events, and triggers, and use `--set-gtid-purged=OFF`. The `--single-transaction` option provides a consistent read of InnoDB data. Nontransactional tables and schema changes during a dump have limitations. Databases are dumped sequentially, so snapshots of multiple databases are not guaranteed to represent the same point in time. See the [MySQL mysqldump documentation](https://dev.mysql.com/doc/refman/8.4/en/mysqldump.html) for these limitations.
 
@@ -207,7 +211,7 @@ This scheduler takes logical backups with `mysqldump`. That fits moderate databa
 2. Create a task in Task Scheduler and set the desired schedule.
 3. Set the action's **Program/script** to the absolute path of `mysqldump.bat`. To use a separate configuration directory, add `--config-dir="D:\MySQL Backups"` to the arguments.
 4. Configure the task's multiple-instance policy so that it does not start a new instance while one is running. The tool also applies its own lock per configuration directory.
-5. Check the task's last run result and `logs/scheduler.log`. Exit `0` is a full success. Exit `4` means the backup is usable and a notification failed. Exit `1` means the backup itself failed. A separate task can run `--health` and treat exit `5` as a stale or missing backup, including when the backup task is disabled. With `slack-url` set, that health failure is sent to Slack. Run `--prune-mirror` on its own schedule when the mirror should follow `retention-days`.
+5. Check the task's last run result and `logs/scheduler.log`. Exit `0` is a full success. Exit `4` means the backup is usable and a notification failed. Exit `1` means the backup itself failed. A separate task can run `--health` and treat exit `5` as a failed newest attempt, or a stale or missing backup, including when the backup task is disabled. With `slack-url` set, that health failure is sent to Slack. Run `--prune-mirror` on its own schedule when the mirror should follow `retention-days`. Run `--prune-failed` on its own schedule to remove expired failed backups and partial files.
 
 The batch file locates the PHP script through `%~dp0`, so you do not need to set a specific starting directory or add `cd`. It forwards arguments to PHP and returns PHP's exit code unchanged. By default, it uses `php.exe` from PATH. To select another PHP executable, set the task account's `PHP_BINARY` environment variable to its absolute path. On WSL or Linux, `mysqldump.sh` does the same and honors `PHP_BINARY`.
 

@@ -13,13 +13,13 @@ final class Config
     private const SETTINGS_KEYS = [
         'mysql-binary', 'mysqldump-binary', 'restore-enabled', 'localhost-host',
         'localhost-port', 'localhost-username', 'localhost-password', 'restore-databases',
-        'retention-days', 'process-timeout', 'slack-url', 'slack-timeout', 'slack-ca-bundle', 'ssl-mode',
+        'retention-days', 'process-timeout', 'slack-url', 'slack-timeout', 'slack-ca-bundle', 'ssl-mode', 'ssl-ca',
         'compress', 'mirror-directory', 'min-free-megabytes', 'log-max-bytes', 'log-keep',
         'preflight', 'encrypt', 'encrypt-key-file', 'restore-drill', 'health-max-age-hours',
         'anomaly-check', 'anomaly-min-percent',
     ];
 
-    private const SSL_MODES = ['REQUIRED', 'PREFERRED', 'DISABLED'];
+    private const SSL_MODES = ['REQUIRED', 'PREFERRED', 'DISABLED', 'VERIFY_CA', 'VERIFY_IDENTITY'];
     private const DATABASE_KEYS = ['host', 'port', 'username', 'password', 'database', 'ignore-table'];
     private const SYSTEM_DATABASES = ['mysql', 'sys', 'information_schema', 'performance_schema'];
 
@@ -66,6 +66,9 @@ final class Config
             ];
             if (!self::isLoopback($connection['host'])) {
                 $connection['ssl-mode'] = $settings['ssl-mode'];
+                if ($settings['ssl-ca'] !== '') {
+                    $connection['ssl-ca'] = $settings['ssl-ca'];
+                }
             }
             $databases = self::indexed($fields, 'database', $context, true);
             $ignore = array_key_exists('ignore-table', $fields)
@@ -244,6 +247,21 @@ final class Config
         if (!in_array($sslMode, self::SSL_MODES, true)) {
             throw new InvalidArgumentException('settings.ini: ssl-mode must be one of ' . implode(', ', self::SSL_MODES) . '.');
         }
+        $sslCa = self::string($input, 'ssl-ca', $context, true, '');
+        if ($sslCa !== '') {
+            $configured = self::resolvePath($root, $sslCa);
+            if (is_link($configured)) {
+                throw new InvalidArgumentException('settings.ini: ssl-ca must be a real file, not a link.');
+            }
+            $resolved = realpath($configured);
+            if ($resolved === false || !is_file($resolved) || !is_readable($resolved)) {
+                throw new InvalidArgumentException('settings.ini: ssl-ca must point to an existing readable file.');
+            }
+            $sslCa = $resolved;
+        }
+        if (in_array($sslMode, ['VERIFY_CA', 'VERIFY_IDENTITY'], true) && $sslCa === '') {
+            throw new InvalidArgumentException('settings.ini: ssl-ca is required when ssl-mode is VERIFY_CA or VERIFY_IDENTITY.');
+        }
 
         $compress = self::boolean($input, 'compress', false, $context);
         if ($compress && !extension_loaded('zlib')) {
@@ -290,6 +308,7 @@ final class Config
             'slack-timeout' => self::integer($input, 'slack-timeout', 10, 1, 60, $context),
             'slack-ca-bundle' => $caBundle,
             'ssl-mode' => $sslMode,
+            'ssl-ca' => $sslCa,
             'compress' => $compress,
             'encrypt' => $encrypt,
             'encrypt-key' => $key,

@@ -91,6 +91,8 @@ INI;
             assertSameValue(26, $config->settings['health-max-age-hours']);
             assertSameValue('off', $config->settings['anomaly-check']);
             assertSameValue(50, $config->settings['anomaly-min-percent']);
+            assertSameValue('REQUIRED', $config->settings['ssl-mode']);
+            assertSameValue('', $config->settings['ssl-ca']);
             assertSameValue('primary', $config->jobs[0]['source']);
             assertSameValue(3306, $config->jobs[0]['connection']['port']);
             assertSameValue([], $config->jobs[0]['ignoreTables']);
@@ -265,6 +267,62 @@ database[0] = inventory
 ";
         $withConfig('retention-days = 30', $local, function (string $root): void {
             assertTrue(!isset(Config::load($root)->jobs[0]['connection']['ssl-mode']), 'Loopback sources keep the client default.');
+        });
+        $withConfig('ssl-mode = off', $database, function (string $root): void {
+            assertThrows(static fn () => Config::load($root));
+        });
+    },
+    'certificate verification requires a real CA file and stays off loopback' => function () use ($withConfig, $database): void {
+        foreach (['VERIFY_IDENTITY', 'VERIFY_CA'] as $mode) {
+            $withConfig('ssl-mode = ' . $mode, $database, function (string $root): void {
+                assertThrows(static fn () => Config::load($root), 'ssl-ca');
+            });
+        }
+        $withConfig("ssl-mode = VERIFY_IDENTITY\nssl-ca = missing.pem", $database, function (string $root): void {
+            assertThrows(static fn () => Config::load($root), 'settings.ini');
+        });
+        $withConfig("ssl-ca = cadir", $database, function (string $root): void {
+            assertThrows(static fn () => Config::load($root), 'ssl-ca');
+        }, static function (string $root): void {
+            mkdir($root . '/cadir');
+        });
+        $prepareCa = static function (string $root): void {
+            file_put_contents($root . '/ca.pem', "test ca\n");
+        };
+        $withConfig("ssl-mode = VERIFY_IDENTITY\nssl-ca = ca.pem", $database, function (string $root): void {
+            $config = Config::load($root);
+            $ca = realpath($root . '/ca.pem');
+            assertSameValue('VERIFY_IDENTITY', $config->settings['ssl-mode']);
+            assertSameValue($ca, $config->settings['ssl-ca']);
+            assertSameValue('VERIFY_IDENTITY', $config->jobs[0]['connection']['ssl-mode']);
+            assertSameValue($ca, $config->jobs[0]['connection']['ssl-ca']);
+        }, $prepareCa);
+        $withConfig("ssl-mode = PREFERRED\nssl-ca = ca.pem", $database, function (string $root): void {
+            $connection = Config::load($root)->jobs[0]['connection'];
+            assertSameValue('PREFERRED', $connection['ssl-mode']);
+            assertSameValue(realpath($root . '/ca.pem'), $connection['ssl-ca']);
+        }, $prepareCa);
+        $withConfig('ssl-ca = ca.pem', $database, function (string $root): void {
+            $connection = Config::load($root)->jobs[0]['connection'];
+            assertSameValue('REQUIRED', $connection['ssl-mode']);
+            assertSameValue(realpath($root . '/ca.pem'), $connection['ssl-ca']);
+        }, $prepareCa);
+        $local = "[local]\nhost = 127.0.0.1\nport = 3307\nusername = backup\npassword = \"secret\"\ndatabase[0] = inventory\n";
+        $withConfig("ssl-mode = VERIFY_IDENTITY\nssl-ca = ca.pem", $local, function (string $root): void {
+            $config = Config::load($root);
+            assertTrue(!isset($config->jobs[0]['connection']['ssl-mode']), 'Loopback sources keep the client default.');
+            assertTrue(!isset($config->jobs[0]['connection']['ssl-ca']), 'Loopback sources do not receive the CA file.');
+            assertSameValue('VERIFY_IDENTITY', $config->settings['ssl-mode']);
+            assertSameValue(realpath($root . '/ca.pem'), $config->settings['ssl-ca']);
+        }, $prepareCa);
+        $withConfig("ssl-mode = VERIFY_CA\nssl-ca = linked.pem", $database, function (string $root): void {
+            if (!is_link($root . '/linked.pem')) {
+                return;
+            }
+            assertThrows(static fn () => Config::load($root), 'ssl-ca');
+        }, static function (string $root): void {
+            file_put_contents($root . '/ca.pem', "test ca\n");
+            @symlink($root . '/ca.pem', $root . '/linked.pem');
         });
         $withConfig('ssl-mode = off', $database, function (string $root): void {
             assertThrows(static fn () => Config::load($root));

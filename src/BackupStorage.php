@@ -14,6 +14,7 @@ require_once __DIR__ . '/ArchiveCrypto.php';
 class BackupStorage
 {
     private const DUMP_NAME = '/^dump-[0-9]+-[A-Za-z0-9_$-]+\.sql(?:\.gz)?(?:\.enc)?$/D';
+    private const FAILED_RESIDUE = '/^(?:manifest\.json|dump-[0-9]+-[A-Za-z0-9_$-]+\.sql(?:\.gz)?(?:\.enc)?(?:\.partial)?|\.preflight-[a-f0-9]{16}\.sql|\.(?:restore|verify)-[a-f0-9]{16}\.sql(?:\.gz)?)$/D';
 
     private string $basePath;
     private ?string $runPath = null;
@@ -530,6 +531,102 @@ class BackupStorage
             }
         }
         return $removed;
+    }
+
+    /**
+     * Delete expired failed runs and abandoned running runs under sql_storage.
+     * Successes and unrecognized contents are kept. A missing directory removes nothing.
+     */
+    public function pruneFailed(int $retentionDays): int
+    {
+        if (is_link($this->basePath)) {
+            throw new RuntimeException('The retention directory is not a real directory.');
+        }
+        if (!file_exists($this->basePath)) {
+            return 0;
+        }
+        $resolved = realpath($this->basePath);
+        if ($resolved === false || !is_dir($resolved)) {
+            throw new RuntimeException('The retention directory is not a real directory.');
+        }
+        $removed = 0;
+        $cutoff = (new DateTimeImmutable('today'))->modify('-' . $retentionDays . ' days')->format('Ymd');
+        foreach ($this->entries($resolved) as $date) {
+            if (!preg_match('/^[0-9]{8}$/D', $date) || $date > $cutoff) {
+                continue;
+            }
+            $parsed = DateTimeImmutable::createFromFormat('!Ymd', $date);
+            if (!$parsed || $parsed->format('Ymd') !== $date) {
+                continue;
+            }
+            $datePath = $resolved . '/' . $date;
+            if (!$this->isDirectDirectory($datePath, $resolved)) {
+                continue;
+            }
+            foreach ($this->entries($datePath) as $run) {
+                if (!preg_match('/^[0-9]{6}-[a-f0-9]{16}$/D', $run)) {
+                    continue;
+                }
+                $runPath = $datePath . '/' . $run;
+                if (!$this->isDirectDirectory($runPath, $datePath) || $this->sameStringPath($runPath, $this->runPath ?? '')) {
+                    continue;
+                }
+                $files = $this->removableFailedFiles($runPath, $run);
+                if ($files === null) {
+                    continue;
+                }
+                foreach (array_diff($files, ['manifest.json']) as $filename) {
+                    if (!unlink($runPath . '/' . $filename)) {
+                        throw new RuntimeException('Cannot remove an expired backup file.');
+                    }
+                }
+                if (!unlink($runPath . '/manifest.json') || !rmdir($runPath)) {
+                    throw new RuntimeException('Cannot remove an expired backup directory.');
+                }
+                $removed++;
+            }
+            if ($this->entries($datePath) === [] && !rmdir($datePath)) {
+                throw new RuntimeException('Cannot remove an empty backup date directory.');
+            }
+        }
+        return $removed;
+    }
+
+    /** @return list<string>|null Filenames that may be deleted, or null when the run must be kept. */
+    private function removableFailedFiles(string $runPath, string $run): ?array
+    {
+        $manifestPath = $runPath . '/manifest.json';
+        if (is_link($manifestPath) || !is_file($manifestPath) || filesize($manifestPath) > 1048576) {
+            return null;
+        }
+        $content = file_get_contents($manifestPath);
+        if ($content === false) {
+            throw new RuntimeException('Cannot read an archived manifest.');
+        }
+        $manifest = json_decode($content, true);
+        if (!is_array($manifest) || ($manifest['schema'] ?? null) !== 1
+            || ($manifest['runId'] ?? null) !== $run
+            || !in_array($manifest['status'] ?? null, ['failed', 'running'], true)
+            || !is_array($manifest['jobs'] ?? null)) {
+            return null;
+        }
+        foreach ($manifest['jobs'] as $job) {
+            $filename = is_array($job) ? ($job['filename'] ?? null) : null;
+            if (!is_string($filename) || !preg_match(self::DUMP_NAME, $filename)) {
+                return null;
+            }
+        }
+        $files = $this->entries($runPath);
+        foreach ($files as $filename) {
+            if (!preg_match(self::FAILED_RESIDUE, $filename)) {
+                return null;
+            }
+            $file = $runPath . '/' . $filename;
+            if (is_link($file) || !is_file($file) || !self::samePath(dirname((string) realpath($file)), $runPath)) {
+                return null;
+            }
+        }
+        return $files;
     }
 
     public static function ensureDirectory(string $path, string $parent): void

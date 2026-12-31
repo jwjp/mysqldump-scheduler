@@ -221,16 +221,25 @@ class Scheduler
         }
     }
 
-    /** Read-only. Does not take the lock or create a log. Pages Slack only when the backup is missing or stale. */
+    /** Read-only. Does not take the lock or create a log. Pages Slack when the newest attempt failed or is unusable, or when a success is missing or stale. A run still marked running is left alone. */
     public function health(): int
     {
         $limit = $this->config->settings['health-max-age-hours'];
+        $rows = $this->storage->summaries();
+        $newest = $rows[0] ?? null;
         $latest = null;
-        foreach ($this->storage->summaries() as $row) {
+        foreach ($rows as $row) {
             if ($row['status'] === 'success' && is_string($row['completedAt']) && $row['completedAt'] !== '') {
                 $latest = $row;
                 break;
             }
+        }
+        if (is_array($newest) && $newest['status'] !== 'success' && $newest['status'] !== 'running') {
+            $note = $latest === null ? '' : ' Last success: ' . $latest['runId'] . '.';
+            if ($newest['status'] === 'failed') {
+                return $this->reportUnhealthy('Health: the newest backup ' . $newest['runId'] . ' failed.' . $note . "\n");
+            }
+            return $this->reportUnhealthy('Health: the newest backup ' . $newest['runId'] . ' is ' . $newest['status'] . '.' . $note . "\n");
         }
         if ($latest === null) {
             return $this->reportUnhealthy('Health: no successful backup is recorded. Limit ' . $limit . "h.\n");
@@ -256,6 +265,15 @@ class Scheduler
             }
             $removed = $this->storage->pruneAt($mirror, $this->config->settings['retention-days']);
             $this->writeLog('info', 'Pruned the mirror; removed ' . $removed . ' run(s).');
+            return 0;
+        });
+    }
+
+    public function pruneFailed(): int
+    {
+        return $this->withLock(function (): int {
+            $removed = $this->storage->pruneFailed($this->config->settings['retention-days']);
+            $this->writeLog('info', 'Pruned failed backups; removed ' . $removed . ' run(s).');
             return 0;
         });
     }

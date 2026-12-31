@@ -64,9 +64,11 @@ log-keep = 5
 ; A backup does not delete files there. Run: php MySQLDump.php --prune-mirror
 ; mirror-directory = "D:\MySQL Backup Mirror"
 
-; Encryption for source servers: REQUIRED (default), PREFERRED, or DISABLED.
+; Encryption for source servers: REQUIRED (default), PREFERRED, DISABLED, VERIFY_CA, or VERIFY_IDENTITY.
 ; Loopback hosts are not affected. REQUIRED encrypts the connection but does not verify the server certificate.
+; VERIFY_CA checks the server certificate against ssl-ca. VERIFY_IDENTITY also checks the hostname.
 ssl-mode = "REQUIRED"
+; ssl-ca = "C:\Certificates\mysql-ca.pem"
 
 ; Slack is optional. Notifications are disabled unless a webhook URL is configured.
 ; Only HTTPS hooks.slack.com/services/... or hooks.slack-gov.com/services/... URLs are allowed.

@@ -129,11 +129,29 @@ return [
             assertTrue(!is_dir($root . '/sql_storage'));
             [$code] = runCliFixture(['--prune-mirror', '--health'], $root);
             assertSameValue(2, $code);
+            [$code] = runCliFixture(['--prune-failed', '--health'], $root);
+            assertSameValue(2, $code);
+            [$code] = runCliFixture(['--prune-failed', '--only=primary'], $root);
+            assertSameValue(2, $code);
             [$code] = runCliFixture(['--config-dir=' . $root, '--prune-mirror', '--only=primary'], $root);
             assertSameValue(2, $code);
             [$code, , $err] = runCliFixture(['--config-dir=' . $root, '--prune-mirror'], $root);
             assertSameValue(1, $code);
             assertTrue(str_contains($err, 'mirror-directory'));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'CLI prune-failed removes nothing when storage is absent' => function (): void {
+        $root = tempDir();
+        try {
+            file_put_contents($root . '/settings.ini', "slack-url = \"\"\n");
+            file_put_contents($root . '/database.ini', "[primary]\nhost = db.example.test\nusername = backup\npassword = secret\ndatabase[] = app\n");
+            [$code, , $err] = runCliFixture(['--config-dir=' . $root, '--prune-failed'], $root);
+            assertSameValue(0, $code);
+            assertSameValue('', $err);
+            assertTrue(!is_dir($root . '/sql_storage'));
+            assertTrue(str_contains((string) file_get_contents($root . '/logs/scheduler.log'), 'Pruned failed backups; removed 0 run(s).'));
         } finally {
             removeTree($root);
         }

@@ -98,6 +98,22 @@ ssl-mode=REQUIRED
 ");
         assertSameValue(hash('sha256', $expected), $data['optionsHash']);
     },
+    'runner passes VERIFY_IDENTITY and the CA path through the option file' => function (): void {
+        $runner = new FixtureProcessRunner();
+        $connection = ['ssl-mode' => 'VERIFY_IDENTITY', 'ssl-ca' => 'forward/slash/path'] + runnerConnection();
+        $result = $runner->run(['runner-fixture', 'inspect'], $connection, null, 10);
+        $data = json_decode($result['stdout'], true, 512, JSON_THROW_ON_ERROR);
+        $expected = str_replace("\r\n", "\n", "[client]
+host=\"127.0.0.1\"
+port=3307
+user=\"backup user\"
+password=\"fixture-secret\"
+ssl-mode=VERIFY_IDENTITY
+ssl-ca=\"forward/slash/path\"
+");
+        assertSameValue(hash('sha256', $expected), $data['optionsHash']);
+        assertThrows(fn() => (new FixtureProcessRunner())->run(['runner-fixture'], ['ssl-mode' => 'VERIFY_CA'] + runnerConnection()), 'ssl-ca');
+    },
     'runner consumes concurrent stdout and stderr without pipe deadlock' => function (): void {
         $runner = new FixtureProcessRunner();
         $result = $runner->run(['runner-fixture', 'pressure'], runnerConnection(), null, 10);

@@ -276,4 +276,59 @@ return [
             removeTree($idle);
         }
     },
+    'prune-failed removes expired failed residue and keeps successes' => function (): void {
+        $root = tempDir();
+        $idle = tempDir();
+        try {
+            $failed = $root . '/sql_storage/20000101/010101-0000000000000001';
+            mkdir($failed, 0700, true);
+            file_put_contents($failed . '/dump-001-source-app.sql.partial', 'partial');
+            file_put_contents($failed . '/.preflight-' . str_repeat('a', 16) . '.sql', 'preflight');
+            file_put_contents($failed . '/manifest.json', json_encode([
+                'schema' => 1, 'runId' => '010101-0000000000000001', 'status' => 'failed',
+                'jobs' => [['filename' => 'dump-001-source-app.sql']],
+            ], JSON_THROW_ON_ERROR));
+            $running = $root . '/sql_storage/20000101/010101-0000000000000002';
+            mkdir($running, 0700, true);
+            file_put_contents($running . '/manifest.json', json_encode([
+                'schema' => 1, 'runId' => '010101-0000000000000002', 'status' => 'running', 'jobs' => [],
+            ], JSON_THROW_ON_ERROR));
+            $today = $root . '/sql_storage/' . date('Ymd') . '/120000-0000000000000003';
+            mkdir($today, 0700, true);
+            file_put_contents($today . '/manifest.json', json_encode([
+                'schema' => 1, 'runId' => '120000-0000000000000003', 'status' => 'failed', 'jobs' => [],
+            ], JSON_THROW_ON_ERROR));
+            $success = oldBackup($root, '010101-0000000000000004');
+            $kept = $root . '/sql_storage/20000101/010101-0000000000000005';
+            mkdir($kept, 0700, true);
+            file_put_contents($kept . '/keep.txt', 'keep');
+            file_put_contents($kept . '/manifest.json', json_encode([
+                'schema' => 1, 'runId' => '010101-0000000000000005', 'status' => 'failed', 'jobs' => [],
+            ], JSON_THROW_ON_ERROR));
+            $broken = $root . '/sql_storage/20000101/010101-0000000000000006';
+            mkdir($broken, 0700, true);
+            file_put_contents($broken . '/manifest.json', '{');
+            $badName = $root . '/sql_storage/20000101/010101-0000000000000007';
+            mkdir($badName, 0700, true);
+            file_put_contents($badName . '/manifest.json', json_encode([
+                'schema' => 1, 'runId' => '010101-0000000000000007', 'status' => 'failed',
+                'jobs' => [['filename' => 'not-a-dump.sql']],
+            ], JSON_THROW_ON_ERROR));
+            $storage = new BackupStorage($root);
+            assertSameValue(2, $storage->pruneFailed(30));
+            assertTrue(!is_dir($failed));
+            assertTrue(!is_dir($running));
+            assertTrue(is_dir($today));
+            assertTrue(is_dir($success));
+            assertTrue(is_file($kept . '/keep.txt'));
+            assertTrue(is_file($broken . '/manifest.json'));
+            assertTrue(is_file($badName . '/manifest.json'));
+            assertSameValue(0, $storage->pruneFailed(30));
+            assertSameValue(0, (new BackupStorage($idle))->pruneFailed(30));
+            assertTrue(!is_dir($idle . '/sql_storage'));
+        } finally {
+            removeTree($root);
+            removeTree($idle);
+        }
+    },
 ];
