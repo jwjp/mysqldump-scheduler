@@ -16,6 +16,7 @@ final class Config
         'retention-days', 'process-timeout', 'slack-url', 'slack-timeout', 'slack-ca-bundle', 'ssl-mode',
         'compress', 'mirror-directory', 'min-free-megabytes', 'log-max-bytes', 'log-keep',
         'preflight', 'encrypt', 'encrypt-key-file', 'restore-drill', 'health-max-age-hours',
+        'anomaly-check', 'anomaly-min-percent',
     ];
 
     private const SSL_MODES = ['REQUIRED', 'PREFERRED', 'DISABLED'];
@@ -262,6 +263,11 @@ final class Config
             $mirror = self::mirrorDirectory($root, $mirror);
         }
 
+        $anomaly = strtolower(self::string($input, 'anomaly-check', $context, false, 'off'));
+        if (!in_array($anomaly, ['off', 'warn', 'fail'], true)) {
+            throw new InvalidArgumentException('settings.ini: anomaly-check must be off, warn, or fail.');
+        }
+
         $mysql = self::string($input, 'mysql-binary', $context, false, PHP_OS_FAMILY === 'Windows' ? 'mysql.exe' : 'mysql');
         $mysqldump = self::string($input, 'mysqldump-binary', $context, false, PHP_OS_FAMILY === 'Windows' ? 'mysqldump.exe' : 'mysqldump');
         return [
@@ -293,6 +299,8 @@ final class Config
             'log-max-bytes' => self::integer($input, 'log-max-bytes', 10485760, 256, 1073741824, $context),
             'log-keep' => self::integer($input, 'log-keep', 5, 1, 50, $context),
             'health-max-age-hours' => self::integer($input, 'health-max-age-hours', 26, 1, 8760, $context),
+            'anomaly-check' => $anomaly,
+            'anomaly-min-percent' => self::integer($input, 'anomaly-min-percent', 50, 1, 100, $context),
         ];
     }
 

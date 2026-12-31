@@ -195,4 +195,85 @@ return [
             removeTree($root);
         }
     },
+    'verify authenticates ciphertext only when a key is supplied' => function (): void {
+        $root = tempDir();
+        try {
+            $key = random_bytes(32);
+            $storage = new BackupStorage($root);
+            $storage->begin();
+            $plainName = 'dump-001-source-app.sql.enc';
+            $gzipName = 'dump-002-source-app.sql.gz.enc';
+            $sql = "-- fixture\nSELECT 1;\n";
+            file_put_contents($storage->dumpPartial($plainName), $sql);
+            $storage->publish($plainName, $key);
+            file_put_contents($storage->compressedPartial($gzipName), gzencode($sql, 6));
+            $storage->publish($gzipName, $key);
+            $run = glob($root . '/sql_storage/*/*', GLOB_ONLYDIR)[0];
+            $jobs = [];
+            foreach ([$plainName, $gzipName] as $filename) {
+                $body = (string) file_get_contents($run . '/' . $filename);
+                $jobs[] = ['filename' => $filename, 'archive' => 'success', 'sha256' => hash('sha256', $body)];
+            }
+            file_put_contents($run . '/manifest.json', json_encode(['jobs' => $jobs], JSON_THROW_ON_ERROR));
+            $byName = [];
+            foreach ($storage->verify(null) as $row) {
+                $byName[$row['filename']] = $row['result'];
+            }
+            assertSameValue('ok', $byName[$plainName]);
+            assertSameValue('ok', $byName[$gzipName]);
+            foreach ($storage->verify($key) as $row) {
+                assertSameValue('ok', $row['result']);
+            }
+            $wrong = [];
+            foreach ($storage->verify(random_bytes(32)) as $row) {
+                $wrong[$row['filename']] = $row['result'];
+            }
+            assertSameValue('auth', $wrong[$plainName]);
+            assertSameValue('auth', $wrong[$gzipName]);
+            foreach (scandir($run) as $entry) {
+                assertTrue(!str_starts_with($entry, '.verify-') && !str_ends_with($entry, '.sql') && !str_ends_with($entry, '.sql.gz'));
+            }
+            $archived = $run . '/' . $plainName;
+            $body = (string) file_get_contents($archived);
+            $body[strlen($body) - 1] = $body[strlen($body) - 1] === 'A' ? 'B' : 'A';
+            file_put_contents($archived, $body);
+            $tampered = [];
+            foreach ($storage->verify($key) as $row) {
+                $tampered[$row['filename']] = $row['result'];
+            }
+            assertSameValue('mismatch', $tampered[$plainName]);
+            assertSameValue('ok', $tampered[$gzipName]);
+        } finally {
+            removeTree($root);
+        }
+    },
+    'mirror retention deletes only expired successful copies' => function (): void {
+        $mirror = tempDir();
+        $idle = tempDir();
+        try {
+            $success = $mirror . '/20000101/010101-0000000000000001';
+            $failed = $mirror . '/20000101/010101-0000000000000002';
+            $unknown = $mirror . '/notes';
+            mkdir($success, 0700, true);
+            mkdir($failed, 0700, true);
+            mkdir($unknown, 0700, true);
+            file_put_contents($unknown . '/keep.txt', 'keep');
+            foreach ([$success => 'success', $failed => 'failed'] as $path => $status) {
+                file_put_contents($path . '/dump-001-source-app.sql', 'old SQL');
+                file_put_contents($path . '/manifest.json', json_encode([
+                    'schema' => 1, 'runId' => basename($path), 'status' => $status, 'completedAt' => '2000-01-01T00:00:00+09:00',
+                    'jobs' => [['filename' => 'dump-001-source-app.sql', 'dump' => 'success', 'archive' => 'success', 'restore' => 'disabled']],
+                ], JSON_THROW_ON_ERROR));
+            }
+            $removed = (new BackupStorage($idle))->pruneAt($mirror, 30);
+            assertSameValue(1, $removed);
+            assertTrue(!is_dir($success));
+            assertTrue(is_dir($failed));
+            assertTrue(is_file($unknown . '/keep.txt'));
+            assertSameValue(0, (new BackupStorage($idle))->pruneAt($mirror, 30));
+        } finally {
+            removeTree($mirror);
+            removeTree($idle);
+        }
+    },
 ];

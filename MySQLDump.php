@@ -18,22 +18,24 @@ $rootPath = __DIR__;
 $mode = 'run';
 $only = null;
 $restoreRun = null;
+$exclusive = "Use only one of --check, --list, --verify, --probe, --health, --drill, --restore-run, or --prune-mirror.\n";
 foreach (array_slice($argv, 1) as $argument) {
     if ($argument === '--help' || $argument === '-h') {
-        echo "Usage: php MySQLDump.php [--config-dir=PATH] [--check|--list|--verify|--probe|--health|--drill|--restore-run=RUNID] [--only=SOURCE[/DATABASE]]\n";
+        echo "Usage: php MySQLDump.php [--config-dir=PATH] [--check|--list|--verify|--probe|--health|--drill|--restore-run=RUNID|--prune-mirror] [--only=SOURCE[/DATABASE]]\n";
         echo "--check         Validate configuration without connecting or writing backups.\n";
         echo "--list          Show recorded backup runs. Read-only, and does not take the lock.\n";
-        echo "--verify        Recompute SHA-256 checksums for archived dumps. Read-only.\n";
+        echo "--verify        Recompute SHA-256 checksums. Decrypts when encryption is configured.\n";
         echo "--probe         Connect to each selected server without dumping data.\n";
         echo "--health        Fail when the newest successful backup is missing or too old.\n";
         echo "--drill         Restore the newest successful backup into a scratch database, then drop it.\n";
         echo "--restore-run   Restore one successful archived run onto the loopback allowlist.\n";
+        echo "--prune-mirror  Delete expired successful copies in the configured mirror directory.\n";
         echo "--only          Limit a backup, --check, --probe, --drill, or --restore-run to one source or source/database.\n";
         exit(0);
     }
-    if (in_array($argument, ['--check', '--list', '--verify', '--probe', '--health', '--drill'], true)) {
+    if (in_array($argument, ['--check', '--list', '--verify', '--probe', '--health', '--drill', '--prune-mirror'], true)) {
         if ($mode !== 'run') {
-            fwrite(STDERR, "Use only one of --check, --list, --verify, --probe, --health, --drill, or --restore-run.\n");
+            fwrite(STDERR, $exclusive);
             exit(2);
         }
         $mode = substr($argument, 2);
@@ -41,7 +43,7 @@ foreach (array_slice($argv, 1) as $argument) {
     }
     if (str_starts_with($argument, '--restore-run=') && strlen($argument) > 14) {
         if ($mode !== 'run' || $restoreRun !== null) {
-            fwrite(STDERR, "Use only one of --check, --list, --verify, --probe, --health, --drill, or --restore-run.\n");
+            fwrite(STDERR, $exclusive);
             exit(2);
         }
         $restoreRun = substr($argument, 14);
@@ -72,8 +74,8 @@ if ($mode === 'restore-run' && !preg_match('/^[0-9]{6}-[a-f0-9]{16}$/D', (string
     fwrite(STDERR, "The --restore-run value must be a run id (HHMMSS- plus 16 hex characters).\n");
     exit(2);
 }
-if ($only !== null && in_array($mode, ['list', 'verify', 'health'], true)) {
-    fwrite(STDERR, "--only cannot be combined with --list, --verify, or --health.\n");
+if ($only !== null && in_array($mode, ['list', 'verify', 'health', 'prune-mirror'], true)) {
+    fwrite(STDERR, "--only cannot be combined with --list, --verify, --health, or --prune-mirror.\n");
     exit(2);
 }
 
@@ -84,7 +86,25 @@ try {
             throw new InvalidArgumentException('The configuration root must be an existing directory.');
         }
         $storage = new MySQLDumpScheduler\BackupStorage($root);
-        exit($mode === 'list' ? renderList($storage->summaries()) : renderVerify($storage->verify()));
+        if ($mode === 'list') {
+            exit(renderList($storage->summaries()));
+        }
+        $key = null;
+        $note = null;
+        try {
+            $loaded = MySQLDumpScheduler\Config::load($root);
+            if ($loaded->settings['encrypt']) {
+                $key = $loaded->settings['encrypt-key'];
+            }
+        } catch (Throwable) {
+            $note = 'Encryption was not checked because configuration could not be loaded.';
+        }
+        $code = renderVerify($storage->verify(is_string($key) && $key !== '' ? $key : null));
+        if ($note !== null) {
+            echo $note . PHP_EOL;
+            fwrite(STDERR, $note . PHP_EOL);
+        }
+        exit($code);
     }
 
     $config = MySQLDumpScheduler\Config::load($rootPath);
@@ -92,12 +112,13 @@ try {
         $config = $config->only($only);
     }
     if ($mode === 'check') {
-        echo sprintf("Configuration OK: %d database(s), restore %s, compression %s, mirror %s, encryption %s, preflight %s.\n", count($config->jobs),
+        echo sprintf("Configuration OK: %d database(s), restore %s, compression %s, mirror %s, encryption %s, preflight %s, anomaly %s.\n", count($config->jobs),
             $config->settings['restore-enabled'] ? 'enabled' : 'disabled',
             $config->settings['compress'] ? 'enabled' : 'disabled',
             $config->settings['mirror-directory'] !== '' ? 'enabled' : 'disabled',
             $config->settings['encrypt'] ? 'enabled' : 'disabled',
-            $config->settings['preflight'] ? 'enabled' : 'disabled');
+            $config->settings['preflight'] ? 'enabled' : 'disabled',
+            $config->settings['anomaly-check']);
         exit(0);
     }
     $scheduler = new MySQLDumpScheduler\Scheduler($config);
@@ -108,6 +129,7 @@ try {
         'probe' => $scheduler->probe(),
         'drill' => $scheduler->drill(),
         'restore-run' => $scheduler->restoreRun((string) $restoreRun),
+        'prune-mirror' => $scheduler->pruneMirror(),
         default => $scheduler->run(),
     });
 } catch (InvalidArgumentException $error) {

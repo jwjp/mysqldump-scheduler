@@ -41,7 +41,15 @@ process-timeout = 3600
 ; restore-drill = false
 
 ; --health exits 5 when the newest successful backup is older than this many hours, or missing.
+; A configured Slack webhook receives that failure only. A fresh backup does not send it.
 ; health-max-age-hours = 26
+
+; Compare a new dump with the previous successful run of the same database.
+; off skips the check. warn records the drop and still succeeds. fail skips restore and drill.
+; The new base-table count or stored size fails when it is below this percent of the previous value.
+; Stored size is compared only when the filename suffix is unchanged.
+; anomaly-check = off
+; anomaly-min-percent = 50
 
 ; Refuse to start when the configuration directory's volume has less free space than this.
 ; 0 disables the check. It does not predict how large the next dump will be.
@@ -53,6 +61,7 @@ log-keep = 5
 
 ; Copy a run to another existing directory after every database is archived and restored.
 ; The directory must be outside this configuration directory. Put it on another disk.
+; A backup does not delete files there. Run: php MySQLDump.php --prune-mirror
 ; mirror-directory = "D:\MySQL Backup Mirror"
 
 ; Encryption for source servers: REQUIRED (default), PREFERRED, or DISABLED.

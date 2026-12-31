@@ -13,6 +13,7 @@ class BackupFixtureRunner extends ProcessRunner
     public int $restoreExit = 0;
     public int $preflightExit = 0;
     public int $sourceCount = 2;
+    public int $payloadBytes = 0;
     public ?int $drillCount = null;
     public bool $sameServer = false;
     public bool $emptyDump = false;
@@ -93,13 +94,17 @@ class BackupFixtureRunner extends ProcessRunner
 
     private function fixtureSql(): string
     {
-        return "-- fixture SQL; no real database is contacted\n"
+        $sql = "-- fixture SQL; no real database is contacted\n"
             . "-- Current Database: `app`\n"
             . "/*!40000 DROP DATABASE IF EXISTS `app`*/;\n"
             . "CREATE DATABASE /*!32312 IF NOT EXISTS*/ `app`;\n"
             . "USE `app`;\n"
             . "INSERT INTO t VALUES ('app');\n"
             . "SELECT 1;\n";
+        if ($this->payloadBytes > 0) {
+            $sql .= '-- pad ' . str_repeat('x', $this->payloadBytes) . "\n";
+        }
+        return $sql;
     }
 }
 
@@ -119,6 +124,14 @@ function onlyManifest(string $root): array
     $files = glob($root . '/sql_storage/*/*/manifest.json');
     assertSameValue(1, count($files));
     return json_decode(file_get_contents($files[0]), true, 512, JSON_THROW_ON_ERROR);
+}
+
+function newestManifest(string $root): array
+{
+    $files = glob($root . '/sql_storage/*/*/manifest.json');
+    assertTrue(is_array($files) && $files !== []);
+    usort($files, static fn(string $left, string $right): int => $right <=> $left);
+    return json_decode((string) file_get_contents($files[0]), true, 512, JSON_THROW_ON_ERROR);
 }
 
 function backupCalls(BackupFixtureRunner $runner): array
@@ -149,6 +162,7 @@ return [
                 $manifest = json_decode(file_get_contents($path), true, 512, JSON_THROW_ON_ERROR);
                 assertSameValue('success', $manifest['status']);
                 assertSameValue('disabled', $manifest['jobs'][0]['restore']);
+                assertSameValue('disabled', $manifest['jobs'][0]['anomaly']);
             }
             $argv = backupCalls($runner)[0]['arguments'];
             foreach (['--routines', '--events', '--triggers', '--single-transaction', '--ignore-table=app.cache', '--ignore-table=app.queue'] as $flag) {
@@ -605,6 +619,153 @@ return [
             assertTrue(!is_file($root . '/logs/scheduler.log'));
         } finally {
             removeTree($root);
+        }
+    },
+    'anomaly check passes the first run and a drop that stays at the ratio' => function (): void {
+        $root = tempDir();
+        try {
+            $extra = "anomaly-check = fail\nanomaly-min-percent = 50\n";
+            $config = schedulerConfig($root, false, $extra);
+            $runner = new BackupFixtureRunner();
+            $runner->sourceCount = 1;
+            $runner->payloadBytes = 400;
+            assertSameValue(0, (new Scheduler($config, $runner))->run());
+            assertSameValue('ok', onlyManifest($root)['jobs'][0]['anomaly']);
+            sleep(1);
+            $runner->sourceCount = 2;
+            assertSameValue(0, (new Scheduler($config, $runner))->run());
+            sleep(1);
+            $runner->sourceCount = 1;
+            assertSameValue(0, (new Scheduler($config, $runner))->run());
+            $job = newestManifest($root)['jobs'][0];
+            assertSameValue('ok', $job['anomaly']);
+            assertSameValue('success', newestManifest($root)['status']);
+        } finally {
+            removeTree($root);
+        }
+    },
+    'anomaly failure keeps the archive and skips restore' => function (): void {
+        $root = tempDir();
+        try {
+            $config = schedulerConfig($root, true, "anomaly-check = fail\nanomaly-min-percent = 50\n");
+            $runner = new BackupFixtureRunner();
+            $runner->sourceCount = 1;
+            $runner->payloadBytes = 400;
+            assertSameValue(0, (new Scheduler($config, $runner))->run());
+            sleep(1);
+            $runner->sourceCount = 0;
+            $runner->restored = [];
+            assertSameValue(1, (new Scheduler($config, $runner))->run());
+            $manifest = newestManifest($root);
+            assertSameValue('failed', $manifest['status']);
+            assertSameValue('success', $manifest['jobs'][0]['archive']);
+            assertSameValue('failed', $manifest['jobs'][0]['anomaly']);
+            assertSameValue('skipped', $manifest['jobs'][0]['restore']);
+            assertTrue(str_contains($manifest['jobs'][0]['error'], 'base tables dropped from 1 to 0'));
+            assertSameValue([], $runner->restored);
+            assertSameValue(2, count(glob($root . '/sql_storage/*/*/*.sql')));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'anomaly warning and a changed suffix do not fail the backup' => function (): void {
+        $root = tempDir();
+        try {
+            $runner = new BackupFixtureRunner();
+            $runner->payloadBytes = 4000;
+            $runner->sourceCount = 4;
+            assertSameValue(0, (new Scheduler(schedulerConfig($root, false, "anomaly-check = warn\n"), $runner))->run());
+            sleep(1);
+            $runner->payloadBytes = 20;
+            assertSameValue(0, (new Scheduler(schedulerConfig($root, false, "anomaly-check = warn\n"), $runner))->run());
+            $warned = newestManifest($root);
+            assertSameValue('success', $warned['status']);
+            assertSameValue('warn', $warned['jobs'][0]['anomaly']);
+            assertTrue(str_contains($warned['jobs'][0]['anomalyDetail'], 'archived bytes dropped'));
+            sleep(1);
+            $runner->payloadBytes = 4000;
+            $runner->sourceCount = 4;
+            assertSameValue(0, (new Scheduler(schedulerConfig($root, false, "anomaly-check = fail\ncompress = true\n"), $runner))->run());
+            $compressed = newestManifest($root);
+            assertSameValue('success', $compressed['status']);
+            assertSameValue('ok', $compressed['jobs'][0]['anomaly']);
+            assertTrue(str_ends_with($compressed['jobs'][0]['filename'], '.sql.gz'));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'a missing table count does not fail when the stored size holds' => function (): void {
+        $root = tempDir();
+        try {
+            $extra = "anomaly-check = fail\n";
+            $config = schedulerConfig($root, false, $extra);
+            $runner = new BackupFixtureRunner();
+            $runner->payloadBytes = 300;
+            assertSameValue(0, (new Scheduler($config, $runner))->run());
+            sleep(1);
+            $runner->failSourceCount = true;
+            assertSameValue(0, (new Scheduler($config, $runner))->run());
+            assertSameValue('ok', newestManifest($root)['jobs'][0]['anomaly']);
+            assertSameValue(null, newestManifest($root)['jobs'][0]['tableCount']);
+        } finally {
+            removeTree($root);
+        }
+    },
+    'health pages only a missing or stale backup and still exits 5 when Slack fails' => function (): void {
+        $root = tempDir();
+        try {
+            $calls = 0;
+            $notifier = static function () use (&$calls): bool {
+                $calls++;
+                return false;
+            };
+            $config = schedulerConfig($root);
+            assertSameValue(5, (new Scheduler($config, null, null, $notifier))->health());
+            assertSameValue(1, $calls);
+            assertTrue(!is_dir($root . '/logs'));
+            $fresh = $root . '/sql_storage/' . date('Ymd') . '/120000-0000000000000009';
+            mkdir($fresh, 0700, true);
+            file_put_contents($fresh . '/manifest.json', json_encode([
+                'schema' => 1, 'status' => 'success', 'runId' => '120000-0000000000000009',
+                'completedAt' => date(DATE_ATOM), 'jobs' => [],
+            ], JSON_THROW_ON_ERROR));
+            $calls = 0;
+            assertSameValue(0, (new Scheduler($config, null, null, $notifier))->health());
+            assertSameValue(0, $calls);
+            assertTrue(!is_file($root . '/logs/scheduler.log'));
+        } finally {
+            removeTree($root);
+        }
+    },
+    'a backup does not prune the mirror and prune-mirror removes only expired successes' => function (): void {
+        $root = tempDir();
+        $mirror = tempDir();
+        try {
+            $expired = $mirror . '/20000101/010101-0000000000000001';
+            $failed = $mirror . '/20000101/010101-0000000000000002';
+            foreach ([$expired => 'success', $failed => 'failed'] as $path => $status) {
+                mkdir($path, 0700, true);
+                file_put_contents($path . '/dump-001-source-app.sql', 'old SQL');
+                $runId = basename($path);
+                file_put_contents($path . '/manifest.json', json_encode([
+                    'schema' => 1, 'runId' => $runId, 'status' => $status, 'completedAt' => '2000-01-01T00:00:00+09:00',
+                    'jobs' => [['filename' => 'dump-001-source-app.sql', 'dump' => 'success', 'archive' => 'success', 'restore' => 'disabled']],
+                ], JSON_THROW_ON_ERROR));
+            }
+            $extra = 'mirror-directory = "' . str_replace('\\', '/', $mirror) . "\"\n";
+            $config = schedulerConfig($root, false, $extra);
+            assertSameValue(0, (new Scheduler($config, new BackupFixtureRunner()))->run());
+            assertTrue(is_dir($expired));
+            assertTrue(is_dir($failed));
+            assertSameValue(0, (new Scheduler($config))->pruneMirror());
+            assertTrue(!is_dir($expired));
+            assertTrue(is_dir($failed));
+            assertSameValue(2, count(glob($mirror . '/*/*/*.sql')));
+            assertTrue(str_contains((string) file_get_contents($root . '/logs/scheduler.log'), 'Pruned the mirror'));
+            assertSameValue(1, (new Scheduler(schedulerConfig($root)))->pruneMirror());
+        } finally {
+            removeTree($root);
+            removeTree($mirror);
         }
     },
 ];

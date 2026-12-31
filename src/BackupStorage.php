@@ -328,9 +328,53 @@ class BackupStorage
         return $rows;
     }
 
-    /** @return list<array{runId: string, filename: string, result: string}> */
-    public function verify(): array
+    /**
+     * Newest successful archive for each source and database, excluding one run.
+     *
+     * @return array<string, array{filename: string, tableCount: ?int, bytes: ?int}>
+     */
+    public function baselines(string $excludeRunId): array
     {
+        $runs = $this->runDirectories();
+        usort($runs, static fn(array $left, array $right): int => [$right['date'], $right['runId']] <=> [$left['date'], $left['runId']]);
+        $found = [];
+        foreach ($runs as $run) {
+            if ($run['runId'] === $excludeRunId || !is_array($run['manifest'])) {
+                continue;
+            }
+            $manifest = $run['manifest'];
+            if (($manifest['status'] ?? null) !== 'success' || !is_array($manifest['jobs'] ?? null)) {
+                continue;
+            }
+            foreach ($manifest['jobs'] as $job) {
+                if (!is_array($job) || ($job['dump'] ?? '') !== 'success' || ($job['archive'] ?? '') !== 'success') {
+                    continue;
+                }
+                $source = $job['source'] ?? null;
+                $database = $job['database'] ?? null;
+                if (!is_string($source) || !is_string($database)) {
+                    continue;
+                }
+                $key = $source . "\0" . $database;
+                if (isset($found[$key])) {
+                    continue;
+                }
+                $found[$key] = [
+                    'filename' => is_string($job['filename'] ?? null) ? $job['filename'] : '',
+                    'tableCount' => is_int($job['tableCount'] ?? null) ? $job['tableCount'] : null,
+                    'bytes' => is_int($job['bytes'] ?? null) ? $job['bytes'] : null,
+                ];
+            }
+        }
+        return $found;
+    }
+
+    /** @return list<array{runId: string, filename: string, result: string}> */
+    public function verify(?string $key = null): array
+    {
+        if ($key === '') {
+            $key = null;
+        }
         $results = [];
         foreach ($this->runDirectories() as $run) {
             if ($run['manifest'] === null) {
@@ -366,11 +410,15 @@ class BackupStorage
                     $results[] = ['runId' => $run['runId'], 'filename' => $filename, 'result' => 'unreadable'];
                     continue;
                 }
-                $results[] = [
-                    'runId' => $run['runId'],
-                    'filename' => $filename,
-                    'result' => hash_equals($hash, $actual) ? 'ok' : 'mismatch',
-                ];
+                if (!hash_equals($hash, $actual)) {
+                    $results[] = ['runId' => $run['runId'], 'filename' => $filename, 'result' => 'mismatch'];
+                    continue;
+                }
+                $result = 'ok';
+                if ($key !== null && str_ends_with($filename, '.enc')) {
+                    $result = $this->authenticateStored($run['path'], $filename, $key);
+                }
+                $results[] = ['runId' => $run['runId'], 'filename' => $filename, 'result' => $result];
             }
             foreach ($this->entries($run['path']) as $entry) {
                 if ($entry === 'manifest.json' || isset($expected[$entry]) || !preg_match(self::DUMP_NAME, $entry)) {
@@ -382,11 +430,28 @@ class BackupStorage
         return $results;
     }
 
-    /** Delete only complete, successful, recognized runs; preserve unknown contents. */
+    /** Delete only complete, successful, recognized runs under sql_storage; preserve unknown contents. */
     public function prune(int $retentionDays): void
     {
+        $this->pruneAt($this->basePath, $retentionDays);
+    }
+
+    /**
+     * Delete expired successful runs whose date directories sit directly under $base.
+     * The mirror root uses that layout. Returns how many run directories were removed.
+     */
+    public function pruneAt(string $base, int $retentionDays): int
+    {
+        if (is_link($base)) {
+            throw new RuntimeException('The retention directory is not a real directory.');
+        }
+        $resolved = realpath($base);
+        if ($resolved === false || !is_dir($resolved)) {
+            throw new RuntimeException('The retention directory is not a real directory.');
+        }
+        $removed = 0;
         $cutoff = (new DateTimeImmutable('today'))->modify('-' . $retentionDays . ' days')->format('Ymd');
-        foreach ($this->entries($this->basePath) as $date) {
+        foreach ($this->entries($resolved) as $date) {
             if (!preg_match('/^[0-9]{8}$/D', $date) || $date > $cutoff) {
                 continue;
             }
@@ -394,8 +459,8 @@ class BackupStorage
             if (!$parsed || $parsed->format('Ymd') !== $date) {
                 continue;
             }
-            $datePath = $this->basePath . '/' . $date;
-            if (!$this->isDirectDirectory($datePath, $this->basePath)) {
+            $datePath = $resolved . '/' . $date;
+            if (!$this->isDirectDirectory($datePath, $resolved)) {
                 continue;
             }
             foreach ($this->entries($datePath) as $run) {
@@ -403,7 +468,7 @@ class BackupStorage
                     continue;
                 }
                 $runPath = $datePath . '/' . $run;
-                if (!$this->isDirectDirectory($runPath, $datePath) || $runPath === $this->runPath) {
+                if (!$this->isDirectDirectory($runPath, $datePath) || $this->sameStringPath($runPath, $this->runPath ?? '')) {
                     continue;
                 }
                 $manifestPath = $runPath . '/manifest.json';
@@ -458,11 +523,13 @@ class BackupStorage
                 if (!unlink($manifestPath) || !rmdir($runPath)) {
                     throw new RuntimeException('Cannot remove an expired backup directory.');
                 }
+                $removed++;
             }
             if ($this->entries($datePath) === [] && !rmdir($datePath)) {
                 throw new RuntimeException('Cannot remove an empty backup date directory.');
             }
         }
+        return $removed;
     }
 
     public static function ensureDirectory(string $path, string $parent): void
@@ -626,6 +693,30 @@ class BackupStorage
         if (!gzclose($output)) {
             @unlink($destination);
             throw new RuntimeException('Cannot finish the compressed dump.');
+        }
+    }
+
+    /** Authenticate ciphertext in the run directory and remove every temporary file. */
+    private function authenticateStored(string $runPath, string $filename, string $key): string
+    {
+        $archived = $runPath . '/' . $filename;
+        $gzip = str_contains($filename, '.sql.gz');
+        $temporary = $runPath . '/.verify-' . bin2hex(random_bytes(8)) . ($gzip ? '.sql.gz' : '.sql');
+        try {
+            ArchiveCrypto::decryptFile($archived, $temporary, $key);
+            if ($gzip) {
+                $this->assertGzipIntact($temporary);
+            } else {
+                clearstatcache(true, $temporary);
+                if (is_link($temporary) || !is_file($temporary) || filesize($temporary) === 0) {
+                    return 'unreadable';
+                }
+            }
+            return 'ok';
+        } catch (Throwable $error) {
+            return str_contains($error->getMessage(), 'authentication') ? 'auth' : 'unreadable';
+        } finally {
+            $this->discardFile($temporary);
         }
     }
 
@@ -812,6 +903,13 @@ class BackupStorage
     private function isDirectDirectory(string $path, string $parent): bool
     {
         return !is_link($path) && is_dir($path) && self::samePath(dirname((string) realpath($path)), $parent);
+    }
+
+    private function sameStringPath(string $left, string $right): bool
+    {
+        $left = str_replace('\\', '/', $left);
+        $right = str_replace('\\', '/', $right);
+        return PHP_OS_FAMILY === 'Windows' ? strcasecmp($left, $right) === 0 : $left === $right;
     }
 
     private static function samePath(string $left, string $right): bool

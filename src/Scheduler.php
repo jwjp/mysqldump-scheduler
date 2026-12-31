@@ -74,9 +74,11 @@ class Scheduler
                 $this->dump($index, $job);
                 $this->storage->saveManifest($this->manifest);
             }
+            $this->evaluateAnomalies();
+            $this->storage->saveManifest($this->manifest);
             if ($this->config->settings['restore-enabled']) {
                 foreach ($this->config->jobs as $index => $job) {
-                    if ($this->manifest['jobs'][$index]['archive'] !== 'success') {
+                    if ($this->manifest['jobs'][$index]['archive'] !== 'success' || $this->manifest['jobs'][$index]['anomaly'] === 'failed') {
                         $this->manifest['jobs'][$index]['restore'] = 'skipped';
                         continue;
                     }
@@ -86,7 +88,7 @@ class Scheduler
             }
             if ($this->config->settings['restore-drill']) {
                 foreach ($this->config->jobs as $index => $job) {
-                    if ($this->manifest['jobs'][$index]['archive'] !== 'success') {
+                    if ($this->manifest['jobs'][$index]['archive'] !== 'success' || $this->manifest['jobs'][$index]['anomaly'] === 'failed') {
                         $this->manifest['jobs'][$index]['drill'] = 'skipped';
                         continue;
                     }
@@ -219,7 +221,7 @@ class Scheduler
         }
     }
 
-    /** Read-only. Does not take the lock or create a log. */
+    /** Read-only. Does not take the lock or create a log. Pages Slack only when the backup is missing or stale. */
     public function health(): int
     {
         $limit = $this->config->settings['health-max-age-hours'];
@@ -231,27 +233,31 @@ class Scheduler
             }
         }
         if ($latest === null) {
-            $message = 'Health: no successful backup is recorded. Limit ' . $limit . "h.\n";
-            echo $message;
-            fwrite(STDERR, $message);
-            return 5;
+            return $this->reportUnhealthy('Health: no successful backup is recorded. Limit ' . $limit . "h.\n");
         }
         $completed = DateTimeImmutable::createFromFormat(DATE_ATOM, $latest['completedAt']);
         if ($completed === false) {
-            $message = "Health: the newest successful backup has an unreadable completion time.\n";
-            echo $message;
-            fwrite(STDERR, $message);
-            return 5;
+            return $this->reportUnhealthy("Health: the newest successful backup has an unreadable completion time.\n");
         }
         $hours = ((new DateTimeImmutable('now'))->getTimestamp() - $completed->getTimestamp()) / 3600;
         if ($hours > $limit) {
-            $message = sprintf("Health: backup %s is stale (%.1f hours old, limit %d).\n", $latest['runId'], $hours, $limit);
-            echo $message;
-            fwrite(STDERR, $message);
-            return 5;
+            return $this->reportUnhealthy(sprintf("Health: backup %s is stale (%.1f hours old, limit %d).\n", $latest['runId'], $hours, $limit));
         }
         echo sprintf("Health OK: %s completed %s (%.1f hours ago, limit %d).\n", $latest['runId'], $latest['completedAt'], max(0, $hours), $limit);
         return 0;
+    }
+
+    public function pruneMirror(): int
+    {
+        return $this->withLock(function (): int {
+            $mirror = $this->config->settings['mirror-directory'];
+            if ($mirror === '') {
+                throw new RuntimeException('Pruning the mirror requires mirror-directory.');
+            }
+            $removed = $this->storage->pruneAt($mirror, $this->config->settings['retention-days']);
+            $this->writeLog('info', 'Pruned the mirror; removed ' . $removed . ' run(s).');
+            return 0;
+        });
     }
 
     public function drill(): int
@@ -324,6 +330,89 @@ class Scheduler
             $this->writeLog('error', 'Mirror failed: ' . $error->getMessage());
             return false;
         }
+    }
+
+    private function reportUnhealthy(string $message): int
+    {
+        echo $message;
+        fwrite(STDERR, $message);
+        $this->notify(rtrim($message), false);
+        return 5;
+    }
+
+    private function evaluateAnomalies(): void
+    {
+        $mode = $this->config->settings['anomaly-check'];
+        if ($mode === 'off') {
+            foreach ($this->manifest['jobs'] as $index => $job) {
+                $this->manifest['jobs'][$index]['anomaly'] = 'disabled';
+            }
+            return;
+        }
+        $baselines = $this->storage->baselines($this->manifest['runId']);
+        $percent = $this->config->settings['anomaly-min-percent'];
+        foreach ($this->manifest['jobs'] as $index => $job) {
+            if (($job['archive'] ?? '') !== 'success') {
+                $this->manifest['jobs'][$index]['anomaly'] = 'skipped';
+                continue;
+            }
+            $key = $job['source'] . "\0" . $job['database'];
+            $reasons = isset($baselines[$key]) ? $this->shrinkReasons($job, $baselines[$key], $percent) : [];
+            if ($reasons === []) {
+                $this->manifest['jobs'][$index]['anomaly'] = 'ok';
+                continue;
+            }
+            $detail = implode('; ', $reasons);
+            if ($mode === 'warn') {
+                $this->manifest['jobs'][$index]['anomaly'] = 'warn';
+                $this->manifest['jobs'][$index]['anomalyDetail'] = $detail;
+                $this->writeLog('warning', $job['filename'] . ': ' . $detail);
+                continue;
+            }
+            $this->manifest['jobs'][$index]['anomaly'] = 'failed';
+            $this->manifest['jobs'][$index]['error'] = $detail;
+            $this->writeLog('error', $job['filename'] . ': ' . $detail);
+        }
+    }
+
+    /** @param array{filename: string, tableCount: ?int, bytes: ?int} $previous */
+    private function shrinkReasons(array $job, array $previous, int $percent): array
+    {
+        $reasons = [];
+        $newCount = $job['tableCount'] ?? null;
+        $oldCount = $previous['tableCount'];
+        if (is_int($newCount) && is_int($oldCount)) {
+            $minimum = $this->minimumShare($oldCount, $percent);
+            if ($newCount < $minimum) {
+                $reasons[] = 'base tables dropped from ' . $oldCount . ' to ' . $newCount . ' (minimum ' . $minimum . ')';
+            }
+        }
+        $newBytes = $job['bytes'] ?? null;
+        $oldBytes = $previous['bytes'];
+        $suffix = $this->storedSuffix((string) ($job['filename'] ?? ''));
+        if (is_int($newBytes) && is_int($oldBytes) && $suffix !== '' && $suffix === $this->storedSuffix($previous['filename'])) {
+            $minimum = $this->minimumShare($oldBytes, $percent);
+            if ($newBytes < $minimum) {
+                $reasons[] = 'archived bytes dropped from ' . $oldBytes . ' to ' . $newBytes . ' (minimum ' . $minimum . ')';
+            }
+        }
+        return $reasons;
+    }
+
+    /** Smallest new value that still satisfies the configured percent. Exactly that ratio passes. */
+    private function minimumShare(int $previous, int $percent): int
+    {
+        return intdiv($previous * $percent + 99, 100);
+    }
+
+    private function storedSuffix(string $filename): string
+    {
+        $position = strpos($filename, '.sql');
+        if ($position === false) {
+            return '';
+        }
+        $suffix = substr($filename, $position);
+        return in_array($suffix, ['.sql', '.sql.gz', '.sql.enc', '.sql.gz.enc'], true) ? $suffix : '';
     }
 
     private function dump(int $index, array $job): void
@@ -909,7 +998,8 @@ class Scheduler
         foreach ($this->manifest['jobs'] as $job) {
             if ($job['dump'] !== 'success' || $job['archive'] !== 'success'
                 || !in_array($job['restore'], ['success', 'disabled'], true)
-                || !in_array($job['drill'] ?? 'disabled', ['success', 'disabled'], true)) {
+                || !in_array($job['drill'] ?? 'disabled', ['success', 'disabled'], true)
+                || !in_array($job['anomaly'] ?? 'disabled', ['disabled', 'ok', 'warn', 'skipped'], true)) {
                 return false;
             }
         }
@@ -935,6 +1025,8 @@ class Scheduler
         foreach ($jobs as $job) {
             if (isset($job['error'])) {
                 $message .= "\n" . $job['filename'] . ': ' . $job['error'];
+            } elseif (($job['anomaly'] ?? '') === 'warn' && is_string($job['anomalyDetail'] ?? null)) {
+                $message .= "\n" . $job['filename'] . ': ' . $job['anomalyDetail'];
             }
         }
         if (isset($this->manifest['error'])) {
@@ -943,7 +1035,7 @@ class Scheduler
         return $message;
     }
 
-    private function notify(string $message): bool
+    private function notify(string $message, bool $logFailure = true): bool
     {
         try {
             if (!(($this->notifier)($this->redact($message)))) {
@@ -951,7 +1043,12 @@ class Scheduler
             }
             return true;
         } catch (Throwable $error) {
-            $this->writeLog('error', $error->getMessage());
+            $detail = $this->redact($error->getMessage());
+            if ($logFailure) {
+                $this->writeLog('error', $detail);
+            } else {
+                fwrite(STDERR, $detail . PHP_EOL);
+            }
             return false;
         }
     }

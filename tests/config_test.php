@@ -89,6 +89,8 @@ INI;
             assertSameValue('', $config->settings['encrypt-key']);
             assertSameValue(false, $config->settings['restore-drill']);
             assertSameValue(26, $config->settings['health-max-age-hours']);
+            assertSameValue('off', $config->settings['anomaly-check']);
+            assertSameValue(50, $config->settings['anomaly-min-percent']);
             assertSameValue('primary', $config->jobs[0]['source']);
             assertSameValue(3306, $config->jobs[0]['connection']['port']);
             assertSameValue([], $config->jobs[0]['ignoreTables']);
@@ -166,6 +168,7 @@ INI;
             'log-keep = 0', 'log-keep = 51', 'log-max-bytes = 255',
             'health-max-age-hours = 0', 'health-max-age-hours = 8761', 'preflight = perhaps',
             'encrypt = perhaps', 'restore-drill = perhaps',
+            'anomaly-check = perhaps', 'anomaly-min-percent = 0', 'anomaly-min-percent = 101',
         ] as $settings) {
             $withConfig($settings, $database, static function ($root): void {
                 assertThrows(static fn () => Config::load($root), 'settings.ini');
